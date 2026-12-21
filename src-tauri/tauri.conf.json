@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "x-api",
+  "version": "../package.json",
+  "identifier": "app.xapi.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUxMEUxQkEyRENEMkUzODAKUldTQTQ5TGNvaHNPNFFNeWVTaGNxQ2RJdnZpSHNCRTRQeGk2UW44cjRSSWVRQ2I1amUzTFAyQ1UK",
+      "endpoints": ["https://github.com/airtab-cn/x-api/releases/latest/download/latest.json"],
+      "requireSignedVersion": true
+    }
+  },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "title": "工作区",
+      "width": 1180,
+      "height": 740,
+      "minWidth": 860,
+      "minHeight": 590,
+      "center": true,
+      "focus": true,
+      "fullscreen": false,
+      "decorations": true,
+      "resizable": true,
+      "closable": true,
+      "minimizable": true,
+      "maximizable": true,
+      "titleBarStyle": "Visible",
+      "hiddenTitle": false,
+      "theme": "Dark",
+      "backgroundColor": "#000000"
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "nsis"],
+    "category": "DeveloperTool",
+    "shortDescription": "本地优先的 API 调试工作台",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns", "icons/icon.ico"],
+    "macOS": { "minimumSystemVersion": "13.0", "signingIdentity": "-" },
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}
