@@ -7,9 +7,11 @@ export type Environment = { id: string; name: string; kind: string; baseUrl: str
 export type Tag = { id: string; name: string; icon: string; activeEnvironment: string | null; environments: Environment[] };
 export type Project = { id: string; name: string; tags: Tag[]; defaultTag: string | null; sort: string; options: Options; variables: Variable[]; transforms?: TransformRules };
 export type Field = { name: string; value: string; enabled: boolean; file: boolean };
+export type BodyKind = "none" | "json" | "text" | "form" | "multipart";
 export type EndpointRow = { id: string; projectId: string | null; tagId: string | null; name: string; method: string };
 export type Endpoint = EndpointRow & {
-  path: string; query: Field[]; headers: Field[]; bodyKind: string; body: string; fields: Field[];
+  path: string; query: Field[]; headers: Field[]; bodyKind: BodyKind;
+  bodyValues: { json: string; text: string; form: Field[]; multipart: Field[] };
   authKind: string; authName: string; authValue: string; options: Options | null; inheritRule: boolean; transforms?: TransformRules;
 };
 export type RuleKind = "header" | "params";
@@ -46,7 +48,7 @@ export function project(): Project {
 export function endpoint(project?: Project): Endpoint {
   return {
     id: uid(), projectId: project?.id ?? null, tagId: project?.defaultTag ?? null, name: "", method: "GET", path: project ? "/" : "",
-    query: [], headers: [], bodyKind: "none", body: "", fields: [], authKind: "none",
+    query: [], headers: [], bodyKind: "none", bodyValues: { json: "", text: "", form: [], multipart: [] }, authKind: "none",
     authName: "", authValue: "", options: null, inheritRule: !!project,
   };
 }

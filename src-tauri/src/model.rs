@@ -252,6 +252,58 @@ pub struct Field {
     pub file: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyValues {
+    pub json: String,
+    pub text: String,
+    pub form: Vec<Field>,
+    pub multipart: Vec<Field>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "StoredRequestBody")]
+pub struct RequestBody {
+    pub body_kind: String,
+    pub body_values: BodyValues,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredRequestBody {
+    body_kind: String,
+    body_values: Option<BodyValues>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    fields: Vec<Field>,
+}
+
+impl From<StoredRequestBody> for RequestBody {
+    fn from(stored: StoredRequestBody) -> Self {
+        let body_values = stored.body_values.unwrap_or_else(|| {
+            let mut values = BodyValues::default();
+            if stored.body_kind == "json" {
+                values.json = stored.body;
+            } else {
+                values.text = stored.body;
+            }
+            for field in stored.fields {
+                if stored.body_kind == "multipart" || field.file {
+                    values.multipart.push(field);
+                } else {
+                    values.form.push(field);
+                }
+            }
+            values
+        });
+        Self {
+            body_kind: stored.body_kind,
+            body_values,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
@@ -263,9 +315,8 @@ pub struct Request {
     pub path: String,
     pub query: Vec<Field>,
     pub headers: Vec<Field>,
-    pub body_kind: String,
-    pub body: String,
-    pub fields: Vec<Field>,
+    #[serde(flatten)]
+    pub body: RequestBody,
     pub auth_kind: String,
     pub auth_name: String,
     pub auth_value: String,
@@ -290,7 +341,7 @@ impl Request {
             return Err("无效的 HTTP 方法".into());
         }
         if !matches!(
-            self.body_kind.as_str(),
+            self.body.body_kind.as_str(),
             "none" | "json" | "text" | "form" | "multipart"
         ) || !matches!(self.auth_kind.as_str(), "none" | "bearer" | "basic" | "key")
         {
@@ -423,9 +474,10 @@ pub(crate) mod fixtures {
             path: "/orders".into(),
             query: vec![],
             headers: vec![],
-            body_kind: "none".into(),
-            body: String::new(),
-            fields: vec![],
+            body: RequestBody {
+                body_kind: "none".into(),
+                body_values: BodyValues::default(),
+            },
             auth_kind: "none".into(),
             auth_name: String::new(),
             auth_value: String::new(),

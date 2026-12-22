@@ -385,22 +385,24 @@ pub async fn send(
             _ => {}
         }
     }
+    let body_kind = request.body.body_kind.as_str();
+    let values = &request.body.body_values;
     let mut body = Value::Null;
-    let mut raw = if matches!(request.body_kind.as_str(), "json" | "text") {
-        interpolate(&request.body, &variables)?
-    } else {
-        String::new()
+    let mut raw = match body_kind {
+        "json" => interpolate(&values.json, &variables)?,
+        "text" => interpolate(&values.text, &variables)?,
+        _ => String::new(),
     };
-    if request.body_kind == "json" {
+    if body_kind == "json" {
         body = serde_json::from_str(&raw).map_err(|_| "请求正文不是合法 JSON")?;
         headers
             .entry(CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("application/json"));
-    } else if request.body_kind == "text" {
+    } else if body_kind == "text" {
         headers
             .entry(CONTENT_TYPE)
             .or_insert(HeaderValue::from_static("text/plain; charset=utf-8"));
-    } else if request.body_kind == "form" {
+    } else if body_kind == "form" {
         headers
             .entry(CONTENT_TYPE)
             .or_insert(HeaderValue::from_static(
@@ -408,13 +410,17 @@ pub async fn send(
             ));
     }
     let mut form_fields = Vec::new();
-    let multipart = request.body_kind == "multipart";
+    let multipart = body_kind == "multipart";
     let mut multipart_text_replacement = None;
-    if request.body_kind == "form" || multipart && rules.params.is_some() {
-        for field in request
-            .fields
+    if body_kind == "form" || multipart && rules.params.is_some() {
+        let fields = if multipart {
+            &values.multipart
+        } else {
+            &values.form
+        };
+        for field in fields
             .iter()
-            .filter(|field| field.enabled && !field.name.is_empty() && (!multipart || !field.file))
+            .filter(|field| field.enabled && !field.name.is_empty() && !field.file)
         {
             form_fields.push((
                 interpolate(&field.name, &variables)?,
@@ -423,16 +429,17 @@ pub async fn send(
         }
     }
     if let Some((rule, interpreter)) = rules.params {
-        let input_body = match request.body_kind.as_str() {
+        let input_body = match body_kind {
             "json" => body,
             "text" => Value::from(raw.as_str()),
             "form" | "multipart" => serde_json::json!(form_fields),
             _ => Value::Null,
         };
         let query: Pairs = url.query_pairs().into_owned().collect();
-        let input = serde_json::json!({ "params": query, "bodyKind": request.body_kind, "body": input_body });
+        let input =
+            serde_json::json!({ "params": query, "bodyKind": body_kind, "body": input_body });
         let output = rules::run(&rule, input, interpreter).await?;
-        let (params, replacement) = replacement_parameters(&output, &request.body_kind)?;
+        let (params, replacement) = replacement_parameters(&output, body_kind)?;
         if let Some(params) = params {
             url.set_query(None);
             if !params.is_empty() {
@@ -455,9 +462,9 @@ pub async fn send(
         .request(method, url)
         .headers(headers)
         .timeout(Duration::from_secs(options.timeout));
-    if matches!(request.body_kind.as_str(), "json" | "text") {
+    if matches!(body_kind, "json" | "text") {
         builder = builder.body(raw);
-    } else if request.body_kind == "form" {
+    } else if body_kind == "form" {
         builder = builder.form(&form_fields);
     } else if multipart {
         let mut form = reqwest::multipart::Form::new();
@@ -468,7 +475,7 @@ pub async fn send(
             }
         }
         let mut total = 0;
-        for field in request.fields.iter().filter(|field| {
+        for field in values.multipart.iter().filter(|field| {
             field.enabled && !field.name.is_empty() && (!replace_text || field.file)
         }) {
             let name = interpolate(&field.name, &variables)?;
@@ -641,8 +648,8 @@ mod tests {
         });
         let mut request = crate::model::fixtures::root(&path);
         request.method = "POST".into();
-        request.body_kind = "json".into();
-        request.body = r#"{"original":"before"}"#.into();
+        request.body.body_kind = "json".into();
+        request.body.body_values.json = r#"{"original":"before"}"#.into();
         request.auth_kind = "bearer".into();
         request.auth_value = "demo".into();
         request.headers.push(Field {
@@ -710,5 +717,72 @@ mod tests {
             replacement_parameters(&serde_json::json!({"params": []}), "multipart").unwrap();
         assert_eq!(query, Some(vec![]));
         assert!(body.is_none());
+    }
+
+    #[tokio::test]
+    async fn urlencoded_sends_only_its_text_fields() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/form", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                assert!(stream.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                headers.push_str(&line.to_lowercase());
+            }
+            assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            assert_eq!(body, b"name=hello+world");
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+
+        let mut request = crate::model::fixtures::root(&url);
+        request.method = "POST".into();
+        request.body.body_kind = "form".into();
+        let field = |name: &str, value: &str, file| Field {
+            name: name.into(),
+            value: value.into(),
+            enabled: true,
+            file,
+        };
+        request.body.body_values.json = "invalid JSON".into();
+        request.body.body_values.text = "{{UNSET}}".into();
+        request.body.body_values.form = vec![
+            field("name", "hello world", false),
+            field("file", "private-path", true),
+        ];
+        request.body.body_values.multipart = vec![field("other", "{{UNSET}}", false)];
+
+        let response = send(
+            &Clients::default(),
+            None,
+            request,
+            PreRequest::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        server.join().unwrap();
     }
 }

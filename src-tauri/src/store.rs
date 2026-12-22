@@ -632,7 +632,19 @@ mod tests {
         let target = Store(Mutex::new(
             open_cipher(&temporary.path().join("two.db"), &"cd".repeat(32)).unwrap(),
         ));
-        let root = crate::model::fixtures::root("https://example.test/standalone");
+        let mut legacy = serde_json::to_value(crate::model::fixtures::root(
+            "https://example.test/standalone",
+        ))
+        .unwrap();
+        legacy.as_object_mut().unwrap().remove("bodyValues");
+        legacy["bodyKind"] = serde_json::json!("form");
+        legacy["body"] = serde_json::json!("saved text");
+        legacy["fields"] = serde_json::json!([
+            {"name":"field","value":"saved form","enabled":true},
+            {"name":"file","value":"local file path","enabled":true,"file":true}
+        ]);
+        let root: Request = serde_json::from_value(legacy).unwrap();
+        assert_eq!(root.body.body_values.multipart[0].value, "local file path");
         save_request(&source, &root).unwrap();
         let path = temporary.path().join("root.xapi");
         backup::export(&source, &path, None, "test-password".into(), false).unwrap();
@@ -642,6 +654,12 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_ne!(rows[0].id, root.id);
         assert!(rows[0].project_id.is_none() && rows[0].tag_id.is_none());
-        assert_eq!(request(&connection, &rows[0].id).unwrap().path, root.path);
+        let restored = request(&connection, &rows[0].id).unwrap();
+        assert_eq!(restored.path, root.path);
+        assert_eq!(restored.body.body_kind, "form");
+        assert_eq!(restored.body.body_values.text, "saved text");
+        assert_eq!(restored.body.body_values.form.len(), 1);
+        assert_eq!(restored.body.body_values.form[0].value, "saved form");
+        assert!(restored.body.body_values.multipart[0].value.is_empty());
     }
 }

@@ -209,6 +209,9 @@ button.save-request:hover:not(:disabled) { border-color: var(--accent-text); bac
 .request-content .form-stack > .select-trigger { width: min(100%, 210px); }
 .sendbar { display: flex; align-items: stretch; gap: 8px; min-width: 0; }
 .sendbar > button { min-width: 80px; min-height: 39px; }
+button.send-request { --send-color: var(--accent-text); border-color: var(--send-color); color: var(--send-color); background: transparent; font-weight: 650; }
+button.send-request:hover:not(:disabled) { border-color: var(--send-color); background: transparent; box-shadow: inset 0 0 0 1px var(--send-color); }
+:root[data-theme="light"] button.send-request { --send-color: var(--accent-readable, var(--accent-text)); }
 .address { display: flex; flex: 1; min-width: 0; align-items: stretch; border: 1px solid var(--strong); border-radius: 8px; background: var(--surface-low); }
 .address .request-method { flex: 0 0 98px; padding-inline: 10px; font: 650 12px var(--mono); border: 0; border-radius: 7px 0 0 7px; border-right: 1px solid var(--strong); }
 .address input { flex: 1; background: transparent; border: none; padding-inline: 12px; font: 13px var(--mono); }
@@ -217,6 +220,8 @@ button.save-request:hover:not(:disabled) { border-color: var(--accent-text); bac
 .tabbar { display: flex; min-height: 38px; gap: 10px; border-bottom: 1px solid var(--line); }
 .tabbar button { background: transparent; border: none; color: var(--muted); border-radius: 0; border-bottom: 2px solid transparent; padding: 4px 7px; }
 .tabbar button.active { color: var(--text); border-bottom-color: var(--accent-text); font-weight: 650; }
+.body-tabs { flex-wrap: wrap; min-height: 32px; gap: 6px; }
+.body-tabs button { min-height: 30px; white-space: nowrap; }
 .request-content { overflow: auto; min-height: 0; padding: 12px 1px 16px; }
 .response-area { border-top: 1px solid var(--line); display: flex; flex: 1 1 47%; min-height: 165px; flex-direction: column; background: var(--surface-low); }
 .response-toolbar { display: flex; align-items: center; gap: 12px; padding: 11px 20px; }

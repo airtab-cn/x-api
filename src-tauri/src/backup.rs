@@ -20,6 +20,15 @@ struct Snapshot {
     rules: Vec<Rule>,
 }
 
+fn clear_upload_paths(body: &mut RequestBody) {
+    let values = &mut body.body_values;
+    for field in values.multipart.iter_mut().chain(&mut values.form) {
+        if field.file {
+            field.value.clear();
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
@@ -69,30 +78,13 @@ fn snapshot(
         }
     }
     for request in &mut requests {
-        for field in &mut request.fields {
-            if field.file {
-                field.value.clear();
-            }
-        }
+        clear_upload_paths(&mut request.body);
         if !includes_secrets && !request.auth_value.contains("{{") {
             request.auth_value.clear();
         }
     }
     Ok(Snapshot {
-        version: if !rules.is_empty()
-            || projects
-                .iter()
-                .any(|project| project.transforms.ids().next().is_some())
-            || requests
-                .iter()
-                .any(|request| request.transforms.ids().next().is_some())
-        {
-            3
-        } else if requests.iter().any(|request| request.project_id.is_none()) {
-            2
-        } else {
-            1
-        },
+        version: 4,
         includes_secrets,
         projects,
         requests,
@@ -164,7 +156,7 @@ fn read_snapshot(path: &Path, password: String) -> Result<Snapshot> {
         return Err("备份超过 64 MiB 上限".into());
     }
     let snapshot: Snapshot = serde_json::from_slice(&bytes).map_err(|_| "无法读取备份数据")?;
-    if !matches!(snapshot.version, 1..=3) {
+    if !matches!(snapshot.version, 1..=4) {
         return Err("不支持此备份版本".into());
     }
     validate_snapshot(&snapshot)?;
@@ -254,11 +246,7 @@ pub fn import(store: &store::Store, path: &Path, password: String) -> Result<usi
             *project_id = project_ids.get(project_id).ok_or("缺少项目")?.clone();
         }
         remap_transforms(&mut request.transforms);
-        for field in &mut request.fields {
-            if field.file {
-                field.value.clear();
-            }
-        }
+        clear_upload_paths(&mut request.body);
         store::save_request(&transaction, request)?;
     }
     transaction.commit().map_err(store::db_error)?;

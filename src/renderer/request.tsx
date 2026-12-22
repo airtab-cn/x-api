@@ -1,16 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Code2, Save, Terminal, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { methods, optionDefaults, type BodyKind, type Endpoint, type History, type Preview, type Project, type Response, type Rule, type Tag } from "../shared/model";
 import type { Run } from "./panels";
 import { SelectMenu } from "./select-menu";
-import { methods, optionDefaults, type Endpoint, type History, type Preview, type Project, type Response, type Rule, type Tag } from "../shared/model";
 import { EnvironmentMark, Fields, PlatformIcon, RequestOptions, TransformRuleFields } from "./widgets";
 
 const tabs = ["Params", "Headers", "Body", "Auth", "前置处理", "选项"];
 const bytes = (size: number) => size >= 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${size} B`;
 const methodOptions = methods.map((method) => ({ value: method, label: method }));
-const bodyOptions = [{ value: "none", label: "无正文" }, { value: "json", label: "JSON" }, { value: "text", label: "文本" },
-  { value: "form", label: "URL 编码表单" }, { value: "multipart", label: "Multipart 表单" }];
+const bodyTabs: { value: BodyKind; label: string; title?: string }[] = [
+  { value: "none", label: "无正文" }, { value: "json", label: "JSON" }, { value: "text", label: "文本" },
+  { value: "multipart", label: "form-data", title: "支持文本字段和文件上传" },
+  { value: "form", label: "x-www-form-urlencoded", title: "URL 编码的文本键值对" },
+];
 const authOptions = [{ value: "none", label: "无认证" }, { value: "bearer", label: "Bearer Token" },
   { value: "basic", label: "Basic Auth" }, { value: "key", label: "API Key · Header" }];
 
@@ -29,6 +32,9 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
   const tag = project?.tags.find((item) => item.id === draft.tagId);
   const environment = tag?.environments.find((item) => item.id === tag.activeEnvironment);
   const defaults = project?.options ?? optionDefaults;
+  const { bodyKind, bodyValues } = draft;
+  const bodyTabId = (kind: BodyKind) => `body-${draft.id}-${kind}`;
+  const bodyPanelId = `body-panel-${draft.id}`;
   useEffect(() => {
     if (responseTab !== "历史") return;
     let current = true;
@@ -62,16 +68,33 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
       <div className="sendbar"><div className="address">
         <SelectMenu className="request-method" label="请求方法" value={draft.method} change={(method) => patch({ method }, true)} options={methodOptions} />
         <input aria-label={project ? "接口路径" : "请求 URL"} placeholder={project ? "/products/42" : "https://example.com/products/42"} value={draft.path} onChange={(event) => patch({ path: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter" && !busy) send(); }} />
-      </div><button className={busy ? "" : "primary"} disabled={busy && !stop} onClick={busy ? stop : send}>{busy ? (stop ? "取消请求" : "准备发送…") : "发送"}</button></div>
+      </div><button className="send-request" disabled={busy && !stop} onClick={busy ? stop : send}>{busy ? (stop ? "取消请求" : "准备发送…") : "发送"}</button></div>
       <div className={previewError ? "resolved warning" : "resolved"} title={preview?.url}>{preview?.url || previewError || (project || draft.path.trim() ? "正在解析地址…" : "请输入完整的 HTTP(S) 地址")}</div>
       <div className="tabbar" role="tablist" aria-label="请求配置">{tabs.map((tab) => <button role="tab" aria-selected={active === tab} className={active === tab ? "active" : ""} key={tab} onClick={() => changeView({ active: tab })}>{tab}</button>)}</div>
       <div className="request-content">
         {active === "Params" && <Fields items={draft.query} change={(query, committed) => patch({ query }, committed)} />}
         {active === "Headers" && <Fields items={draft.headers} change={(headers, committed) => patch({ headers }, committed)} />}
         {active === "Body" && <div className="form-stack">
-          <SelectMenu label="正文类型" value={draft.bodyKind} change={(bodyKind) => patch({ bodyKind }, true)} options={bodyOptions} />
-          {["json", "text"].includes(draft.bodyKind) && <textarea className="code-input" rows={8} aria-label="请求正文" placeholder={draft.bodyKind === "json" ? "{}" : "请求正文"} spellCheck={false} value={draft.body} onChange={(event) => patch({ body: event.target.value })} />}
-          {["form", "multipart"].includes(draft.bodyKind) && <Fields items={draft.fields} multipart={draft.bodyKind === "multipart"} change={(fields, committed) => patch({ fields }, committed)} />}
+          <div className="tabbar body-tabs" role="tablist" aria-label="正文类型" onKeyDown={(event) => {
+            const index = bodyTabs.findIndex((tab) => tab.value === bodyKind);
+            const count = bodyTabs.length;
+            const next = event.key === "Home" ? 0 : event.key === "End" ? count - 1 :
+              event.key === "ArrowLeft" ? (index + count - 1) % count : event.key === "ArrowRight" ? (index + 1) % count : -1;
+            if (next < 0) return;
+            event.preventDefault();
+            event.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")[next]?.focus();
+            patch({ bodyKind: bodyTabs[next].value }, true);
+          }}>{bodyTabs.map(({ value, label, title }) => <button type="button" role="tab" key={value}
+            id={bodyTabId(value)} aria-controls={bodyPanelId} aria-selected={bodyKind === value}
+            tabIndex={bodyKind === value ? 0 : -1} className={bodyKind === value ? "active" : ""}
+            title={title} onClick={() => patch({ bodyKind: value }, true)}>{label}</button>)}</div>
+          <div role="tabpanel" className="form-stack" id={bodyPanelId} aria-labelledby={bodyTabId(bodyKind)}>
+            {(bodyKind === "json" || bodyKind === "text") && <textarea key={bodyKind} className="code-input" rows={8} aria-label="请求正文"
+              placeholder={bodyKind === "json" ? "{}" : "请求正文"} spellCheck={false} value={bodyValues[bodyKind]}
+              onChange={(event) => patch({ bodyValues: { ...bodyValues, [bodyKind]: event.target.value } })} />}
+            {(bodyKind === "form" || bodyKind === "multipart") && <Fields key={bodyKind} items={bodyValues[bodyKind]} multipart={bodyKind === "multipart"}
+              change={(fields, committed) => patch({ bodyValues: { ...bodyValues, [bodyKind]: fields } }, committed)} />}
+          </div>
         </div>}
         {active === "Auth" && <div className="form-stack">
           <div className="form-row"><span>认证方式</span><SelectMenu label="认证方式" value={draft.authKind}
