@@ -1,8 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Code2, Save, Terminal, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { methods, optionDefaults, type BodyKind, type Endpoint, type History, type Preview, type Project, type Response, type Rule, type Tag } from "../shared/model";
 import type { Run } from "./panels";
+import { ResizeHandle, useLayoutSize } from "./resize";
 import { SelectMenu } from "./select-menu";
 import { EnvironmentMark, Fields, PlatformIcon, RequestOptions, TransformRuleFields } from "./widgets";
 
@@ -19,6 +20,19 @@ const authOptions = [{ value: "none", label: "无认证" }, { value: "bearer", l
 
 export type RequestView = { active?: string; responseTab?: string; pretty?: boolean; customRules?: boolean };
 
+function ResponseHeaders({ headers }: { headers: Response["headers"] }) {
+  const [width, resize] = useLayoutSize("response-header-name");
+  const header = useRef<HTMLDivElement>(null);
+  return <dl className="response-headers" style={{ "--response-header-name": width ? `${width}px` : undefined } as CSSProperties}>
+    <div className="response-header-columns" ref={header}><div className="resizable-col">名称
+      <ResizeHandle axis="x" label="调整响应头列宽"
+        measure={() => header.current?.firstElementChild?.getBoundingClientRect().width ?? 125}
+        resize={(size) => resize(Math.max(100, Math.min(size, (header.current?.clientWidth ?? 400) - 120)))} />
+    </div><span>值</span></div>
+    {headers.map(([name, value], index) => <div key={index}><dt>{name}</dt><dd>{value}</dd></div>)}
+  </dl>;
+}
+
 export function RequestEditor({ draft, project, preview, previewError, view, changeView, patch, saveOnBlur, send, save, remove, changeEnvironment, openRules, rules, busy, stop, response, run }: {
   draft: Endpoint; project?: Project; preview: Preview | null; previewError: string; patch: (change: Partial<Endpoint>, committed?: boolean) => void;
   send: () => void; save: () => void; remove: () => void; changeEnvironment: (tag: Tag, id: string | null) => void;
@@ -27,6 +41,11 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
 }) {
   const { active = "Params", responseTab = "正文", pretty = true, customRules = false } = view ?? {};
   const [history, setHistory] = useState<History[]>([]);
+  const [addressHeight, resizeAddress] = useLayoutSize("address");
+  const [requestHeight, resizeRequest] = useLayoutSize("request");
+  const layout = useRef<HTMLDivElement>(null);
+  const addressPanel = useRef<HTMLElement>(null);
+  const requestPanel = useRef<HTMLElement>(null);
   const useOwnRules = customRules || !!(draft.transforms?.params || draft.transforms?.header);
   const ruleMode = project && draft.inheritRule ? "inherit" : useOwnRules ? "own" : "none";
   const tag = project?.tags.find((item) => item.id === draft.tagId);
@@ -45,10 +64,12 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
   if (pretty && response && !response.truncated && text.length <= 256 * 1024) {
     try { text = JSON.stringify(JSON.parse(text), null, 2); } catch { }
   }
-  return <>
-    <section className="request-area" aria-label="请求编辑器" onBlur={(event) => {
+  return <div ref={layout} className={project ? "request-layout project-request" : "request-layout"}
+    style={{ "--address-size": addressHeight ? `${addressHeight}px` : undefined, "--request-size": requestHeight ? `${requestHeight}px` : undefined } as CSSProperties}
+    onBlur={(event) => {
       if (event.target instanceof HTMLTextAreaElement || (event.target instanceof HTMLInputElement && event.target.type !== "checkbox")) saveOnBlur();
     }}>
+    <section className="request-address" aria-label="请求地址" ref={addressPanel}>
       <div className="endpoint-title"><input aria-label="接口名称" title={draft.name || undefined} placeholder="未命名接口" value={draft.name} onChange={(event) => patch({ name: event.target.value })} />
         <div className="spacer" /><button className="save-request" disabled={busy} onClick={save}><Save size={15} /> 保存接口</button>
         <button className="icon-button row-delete" aria-label="删除接口" title="删除接口" disabled={busy} onClick={remove}><Trash2 size={16} /></button>
@@ -67,13 +88,19 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
       </div>}
       <div className="sendbar"><div className="address">
         <SelectMenu className="request-method" label="请求方法" value={draft.method} change={(method) => patch({ method }, true)} options={methodOptions} />
-        <input aria-label={project ? "接口路径" : "请求 URL"} placeholder={project ? "/products/42" : "https://example.com/products/42"} value={draft.path} onChange={(event) => patch({ path: event.target.value })} onKeyDown={(event) => { if (event.key === "Enter" && !busy) send(); }} />
+        <textarea rows={1} aria-label={project ? "接口路径" : "请求 URL"} placeholder={project ? "/products/42" : "https://example.com/products/42"}
+          value={draft.path} spellCheck={false} onChange={(event) => patch({ path: event.target.value.replace(/[\r\n]/g, "") })}
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); if (!busy) send(); } }} />
       </div><button className="send-request" disabled={busy && !stop} onClick={busy ? stop : send}>{busy ? (stop ? "取消请求" : "准备发送…") : "发送"}</button></div>
       <div className={previewError ? "resolved warning" : "resolved"} title={preview?.url}>{preview?.url || previewError || (project || draft.path.trim() ? "正在解析地址…" : "请输入完整的 HTTP(S) 地址")}</div>
+    </section>
+    <ResizeHandle axis="y" label="调整请求地址高度" measure={() => addressPanel.current?.offsetHeight ?? 140}
+      resize={(height) => resizeAddress(Math.max(112, Math.min(height, (layout.current?.clientHeight ?? 310) - 198)))} />
+    <section className="request-area" aria-label="请求内容" ref={requestPanel}>
       <div className="tabbar" role="tablist" aria-label="请求配置">{tabs.map((tab) => <button role="tab" aria-selected={active === tab} className={active === tab ? "active" : ""} key={tab} onClick={() => changeView({ active: tab })}>{tab}</button>)}</div>
       <div className="request-content">
-        {active === "Params" && <Fields items={draft.query} change={(query, committed) => patch({ query }, committed)} />}
-        {active === "Headers" && <Fields items={draft.headers} change={(headers, committed) => patch({ headers }, committed)} />}
+        {active === "Params" && <Fields key="params" columnGroup="params" items={draft.query} change={(query, committed) => patch({ query }, committed)} />}
+        {active === "Headers" && <Fields key="headers" columnGroup="headers" items={draft.headers} change={(headers, committed) => patch({ headers }, committed)} />}
         {active === "Body" && <div className="form-stack">
           <div className="tabbar body-tabs" role="tablist" aria-label="正文类型" onKeyDown={(event) => {
             const index = bodyTabs.findIndex((tab) => tab.value === bodyKind);
@@ -92,7 +119,7 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
             {(bodyKind === "json" || bodyKind === "text") && <textarea key={bodyKind} className="code-input" rows={8} aria-label="请求正文"
               placeholder={bodyKind === "json" ? "{}" : "请求正文"} spellCheck={false} value={bodyValues[bodyKind]}
               onChange={(event) => patch({ bodyValues: { ...bodyValues, [bodyKind]: event.target.value } })} />}
-            {(bodyKind === "form" || bodyKind === "multipart") && <Fields key={bodyKind} items={bodyValues[bodyKind]} multipart={bodyKind === "multipart"}
+            {(bodyKind === "form" || bodyKind === "multipart") && <Fields key={bodyKind} items={bodyValues[bodyKind]} formKind={bodyKind}
               change={(fields, committed) => patch({ bodyValues: { ...bodyValues, [bodyKind]: fields } }, committed)} />}
           </div>
         </div>}
@@ -120,6 +147,8 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
         </div>}
       </div>
     </section>
+    <ResizeHandle axis="y" label="调整请求与响应高度" measure={() => requestPanel.current?.offsetHeight ?? 180}
+      resize={(height) => resizeRequest(Math.max(88, Math.min(height, (layout.current?.clientHeight ?? 310) - (addressPanel.current?.offsetHeight ?? 112) - 110)))} />
     <section className="response-area" aria-label="响应">
       <div className="response-toolbar"><h2>响应</h2>{response && <>
         <span className={response.status < 400 ? "status success" : "status failure"}>{response.status} {response.statusText}</span><span className="muted">{response.elapsed} ms</span><span className="muted">{response.truncated ? "≥ " : ""}{bytes(response.size)}</span></>}
@@ -127,12 +156,12 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
       </div>
       <div className="response-content">
         {responseTab === "历史" ? (history.length ? <div className="history">{history.map((entry, index) => <div key={index}><span>{new Date(entry.at * 1000).toLocaleString()}</span><b>{entry.status}</b><span>{entry.elapsed} ms</span></div>)}</div> : <p className="muted">暂无请求记录。这里只保存状态、时间和耗时。</p>)
-          : responseTab === "响应头" ? (response ? <dl className="response-headers">{response.headers.map(([name, value], index) => <div key={index}><dt>{name}</dt><dd>{value}</dd></div>)}</dl> : <p className="muted">等待响应</p>)
+          : responseTab === "响应头" ? (response ? <ResponseHeaders headers={response.headers} /> : <p className="muted">等待响应</p>)
           : response ? <><div className="inline-actions response-actions"><label className="check"><input type="checkbox" checked={pretty} onChange={(event) => changeView({ pretty: event.target.checked })} />格式化 JSON</label>
               <button className="subtle" onClick={() => void run(() => navigator.clipboard.writeText(response.body))}>复制预览</button></div>
               {response.truncated && <p className="warning">仅预览前 1 MiB</p>}<pre className="output">{text || "（空响应）"}</pre></>
             : <div className="response-placeholder"><Terminal size={22} /> <span>{busy ? "等待服务器返回…" : "发送请求后，响应会显示在这里。"}</span></div>}
       </div>
     </section>
-  </>;
+  </div>;
 }

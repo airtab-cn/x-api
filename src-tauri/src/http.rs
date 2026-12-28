@@ -98,6 +98,32 @@ fn interpolate(value: &str, variables: &HashMap<String, String>) -> Result<Strin
     Ok(result)
 }
 
+fn form_value(field: &Field, variables: &HashMap<String, String>) -> Result<String> {
+    let value = interpolate(&field.value, variables)?;
+    let kind = match field.value_type {
+        None => return Ok(value),
+        Some(FormValueType::Number) => {
+            if serde_json::from_str::<serde_json::Number>(&value).is_ok() {
+                return Ok(value.trim().to_owned());
+            }
+            "有效数字"
+        }
+        Some(FormValueType::Boolean) => {
+            if matches!(value.trim(), "true" | "false") {
+                return Ok(value.trim().to_owned());
+            }
+            "布尔值 true 或 false"
+        }
+        Some(FormValueType::Json) => {
+            if let Ok(json) = serde_json::from_str::<Value>(&value) {
+                return Ok(json.to_string());
+            }
+            "合法 JSON"
+        }
+    };
+    Err(format!("表单字段 {} 需要{}", field.name, kind))
+}
+
 fn resolve<'a>(
     project: Option<&'a Project>,
     request: &Request,
@@ -424,7 +450,7 @@ pub async fn send(
         {
             form_fields.push((
                 interpolate(&field.name, &variables)?,
-                interpolate(&field.value, &variables)?,
+                form_value(field, &variables)?,
             ));
         }
     }
@@ -479,8 +505,8 @@ pub async fn send(
             field.enabled && !field.name.is_empty() && (!replace_text || field.file)
         }) {
             let name = interpolate(&field.name, &variables)?;
-            let value = interpolate(&field.value, &variables)?;
             if field.file {
+                let value = interpolate(&field.value, &variables)?;
                 let file = std::path::Path::new(&value);
                 let metadata =
                     std::fs::metadata(file).map_err(|_| "无法读取上传文件，请重新选择")?;
@@ -499,7 +525,7 @@ pub async fn send(
                     reqwest::multipart::Part::bytes(bytes).file_name(file_name),
                 );
             } else {
-                form = form.text(name, value);
+                form = form.text(name, form_value(field, &variables)?);
             }
         }
         builder = builder.multipart(form);
@@ -585,6 +611,7 @@ mod tests {
             value: "10".into(),
             enabled: true,
             file: false,
+            value_type: None,
         });
         let direct = preview(None, &request).unwrap();
         assert_eq!(
@@ -657,6 +684,7 @@ mod tests {
             value: "remove".into(),
             enabled: true,
             file: false,
+            value_type: None,
         });
         let rule = |kind, code: &str| Rule {
             id: id(),
@@ -719,6 +747,31 @@ mod tests {
         assert!(body.is_none());
     }
 
+    #[test]
+    fn validates_and_encodes_typed_form_values() {
+        let mut field = Field {
+            name: "sample".into(),
+            value: "{{VALUE}}".into(),
+            enabled: true,
+            file: false,
+            value_type: Some(FormValueType::Number),
+        };
+        let variables = HashMap::from([("VALUE".into(), "-2.5e3".into())]);
+        assert_eq!(form_value(&field, &variables).unwrap(), "-2.5e3");
+        field.value_type = Some(FormValueType::Boolean);
+        assert!(form_value(&field, &variables).is_err());
+        field.value = " true ".into();
+        assert_eq!(form_value(&field, &variables).unwrap(), "true");
+        field.value_type = Some(FormValueType::Json);
+        field.value = r#"{ "sample": [1, true] }"#.into();
+        assert_eq!(
+            form_value(&field, &variables).unwrap(),
+            r#"{"sample":[1,true]}"#
+        );
+        field.value = "{invalid}".into();
+        assert!(form_value(&field, &variables).is_err());
+    }
+
     #[tokio::test]
     async fn urlencoded_sends_only_its_text_fields() {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -764,6 +817,7 @@ mod tests {
             value: value.into(),
             enabled: true,
             file,
+            value_type: None,
         };
         request.body.body_values.json = "invalid JSON".into();
         request.body.body_values.text = "{{UNSET}}".into();

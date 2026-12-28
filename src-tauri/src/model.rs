@@ -250,6 +250,16 @@ pub struct Field {
     pub enabled: bool,
     #[serde(default)]
     pub file: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_type: Option<FormValueType>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormValueType {
+    Number,
+    Boolean,
+    Json,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

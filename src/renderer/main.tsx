@@ -9,6 +9,7 @@ import { useAppearance, type AppearancePreview } from "./appearance";
 import { AppSettings, ProjectEditor, RuleHelp, RuleLibrary, confirmAction, type Run } from "./panels";
 import { RequestEditor, type RequestView } from "./request";
 import { RowMenu, type MenuAnchor } from "./row-menu";
+import { ResizeHandle, useLayoutSize } from "./resize";
 import { SelectMenu } from "./select-menu";
 import { defaultAppearance, type Endpoint, type EndpointRow, type Initial, type Preferences, type Preview, type Project, type Response, type Rule, type Tag, endpoint, project, uid } from "../shared/model";
 import { EnvironmentMark, Method, PlatformIcon } from "./widgets";
@@ -96,6 +97,8 @@ function App() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [savingSidebar, setSavingSidebar] = useState(false);
+  const [sidebarWidth, resizeSidebar] = useLayoutSize("sidebar");
+  const sidebar = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const activeTabButton = useRef<HTMLButtonElement>(null);
   const systemLight = useAppearance(appearancePreview?.appearance ?? data?.preferences.appearance ?? defaultAppearance,
@@ -374,8 +377,9 @@ function App() {
     return () => { window.removeEventListener("keydown", key); void unlisten.then((cleanup) => cleanup()).catch(() => {}); };
   }, [draft, projectSelected, busy, collapsed, data, savingSidebar]);
 
-  return <main className={collapsed ? "workbench compact-sidebar" : "workbench"}>
-    <aside className="sidebar" aria-label="项目侧栏">
+  return <main className={collapsed ? "workbench compact-sidebar" : "workbench"}
+    style={{ "--sidebar-size": sidebarWidth ? `${sidebarWidth}px` : undefined } as React.CSSProperties}>
+    <aside className="sidebar" aria-label="项目侧栏" ref={sidebar}>
       <div className="project-tools">
         <div className="sidebar-title">
           {!collapsed && <h1>项目</h1>}
@@ -453,6 +457,8 @@ function App() {
             <Github size={16} /></button></div>
       </div>
     </aside>
+    {!collapsed && <ResizeHandle axis="x" label="调整项目侧栏宽度" measure={() => sidebar.current?.offsetWidth ?? 240}
+      resize={(width) => resizeSidebar(Math.max(180, Math.min(width, window.innerWidth - 420)))} />}
     <div className="main-panel">
       <header className="workspace-bar">
         {workspace.tabs.length > 0 && <div className="request-tabs" role="tablist" aria-label="打开的接口">

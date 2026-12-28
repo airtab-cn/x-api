@@ -1,7 +1,8 @@
 import { AppWindow, Box, Cloud, Monitor, Server, Smartphone, Tablet, Terminal, X, Plus, Trash2 } from "lucide-react";
-import { useLayoutEffect, useId, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useId, useRef, type CSSProperties, type ReactNode } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ruleKindLabels, type Environment, type Field, type Options, type Rule, type TransformRules, type Variable } from "../shared/model";
+import { ruleKindLabels, type Environment, type Field, type FormValueType, type Options, type Rule, type TransformRules, type Variable } from "../shared/model";
+import { ResizeHandle, useLayoutSize } from "./resize";
 import { SelectMenu } from "./select-menu";
 
 export function PlatformIcon({ icon, label }: { icon: string; label: string }) {
@@ -46,25 +47,53 @@ export function Modal({ title, children, close, drawer = false }: { title: strin
   </dialog>;
 }
 
-export function Fields({ items, change, multipart = false }: { items: Field[]; change: (items: Field[], committed?: boolean) => void; multipart?: boolean }) {
+const formTypes = [{ value: "text", label: "文本" }, { value: "number", label: "数字" },
+  { value: "boolean", label: "布尔值" }, { value: "json", label: "JSON" }];
+const multipartTypes = [...formTypes, { value: "file", label: "文件" }];
+
+export function Fields({ items, change, formKind, columnGroup = "fields" }: {
+  items: Field[]; change: (items: Field[], committed?: boolean) => void; formKind?: "form" | "multipart"; columnGroup?: string;
+}) {
+  const group = formKind ?? columnGroup;
+  const [nameWidth, resizeName] = useLayoutSize(`${group}-name`);
+  const [typeWidth, resizeType] = useLayoutSize(`${group}-type`);
+  const header = useRef<HTMLDivElement>(null);
+  const name = useRef<HTMLDivElement>(null);
+  const type = useRef<HTMLDivElement>(null);
   const edit = (index: number, update: Partial<Field>, committed = false) => change(items.map((item, at) => at === index ? { ...item, ...update } : item), committed);
-  return <div className="field-table">
-    <div className="field-head"><span /><span>名称</span><span>值</span><span /></div>
-    {items.map((field, index) => <div className="field-row" key={index}>
+  return <div className={formKind ? "field-table typed-fields" : "field-table"}
+    style={{ "--field-name": nameWidth ? `${nameWidth}px` : undefined, "--field-type": typeWidth ? `${typeWidth}px` : undefined } as CSSProperties}>
+    <div className="field-head" ref={header}><span /><div className="resizable-col" ref={name}>名称
+      <ResizeHandle axis="x" label="调整名称列宽" measure={() => name.current?.offsetWidth ?? 100}
+        resize={(width) => resizeName(Math.max(80, Math.min(width, (header.current?.clientWidth ?? 360) - (type.current?.offsetWidth ?? 0) - 200)))} />
+    </div>{formKind && <div className="resizable-col" ref={type}>类型
+      <ResizeHandle axis="x" label="调整类型列宽" measure={() => type.current?.offsetWidth ?? 104}
+        resize={(width) => resizeType(Math.max(85, Math.min(width, (header.current?.clientWidth ?? 360) - (name.current?.offsetWidth ?? 80) - 200)))} />
+    </div>}<span>值</span><span /></div>
+    {items.map((field, index) => {
+      const isFile = formKind === "multipart" && field.file;
+      return <div className="field-row" key={index}>
       <input aria-label={`启用第 ${index + 1} 项`} type="checkbox" checked={field.enabled} onChange={(event) => edit(index, { enabled: event.target.checked }, true)} />
       <input aria-label="字段名称" value={field.name} onChange={(event) => edit(index, { name: event.target.value })} placeholder="name" />
-      <div className="input-group">
-        {multipart && <SelectMenu label="字段类型" value={field.file ? "file" : "text"}
-          change={(value) => { if ((value === "file") !== field.file) edit(index, { file: value === "file", value: "" }, true); }}
-          options={[{ value: "text", label: "文本" }, { value: "file", label: "文件" }]} />}
-        {field.file ? <button className="file-choice" title={field.value} onClick={async () => {
+      {formKind && <SelectMenu label="字段类型" value={isFile ? "file" : field.valueType ?? "text"}
+        change={(kind) => {
+          const file = kind === "file";
+          const valueType = kind === "text" || file ? undefined : kind as FormValueType;
+          const value = kind === "boolean" ? String(field.value === "true") : file !== isFile ? "" : field.value;
+          edit(index, { file, valueType, value }, true);
+        }} options={formKind === "multipart" ? multipartTypes : formTypes} />}
+      {isFile ? <button className="file-choice" title={field.value} onClick={async () => {
           const file = await open({ multiple: false });
           if (typeof file === "string") edit(index, { value: file }, true);
         }}>{field.value.split(/[\\/]/).pop() || "选择文件…"}</button> :
-          <input aria-label="字段值" value={field.value} onChange={(event) => edit(index, { value: event.target.value })} placeholder="value" />}
-      </div>
+        formKind && field.valueType === "boolean" ? <SelectMenu label="字段值" value={field.value}
+          change={(value) => edit(index, { value }, true)} options={[{ value: "true", label: "true" }, { value: "false", label: "false" }]} /> :
+        formKind && field.valueType === "json" ? <textarea className="code-input" rows={2} aria-label="字段值" value={field.value}
+          onChange={(event) => edit(index, { value: event.target.value })} placeholder='{"key":"value"}' spellCheck={false} /> :
+          <input aria-label="字段值" value={field.value} onChange={(event) => edit(index, { value: event.target.value })}
+            inputMode={formKind && field.valueType === "number" ? "decimal" : undefined} placeholder={formKind && field.valueType === "number" ? "0" : "value"} />}
       <button className="icon-button" title="移除字段" aria-label="移除字段" onClick={() => change(items.filter((_, at) => at !== index), true)}><Trash2 size={14} /></button>
-    </div>)}
+    </div>; })}
     <button className="subtle table-add" onClick={() => change([...items, { name: "", value: "", enabled: true, file: false }], true)}><Plus size={14} /> 添加字段</button>
   </div>;
 }
