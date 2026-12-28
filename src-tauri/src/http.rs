@@ -6,7 +6,7 @@ use reqwest::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -304,9 +304,64 @@ fn replacement_headers(output: &Value) -> Result<HeaderMap> {
 
 type Pairs = Vec<(String, String)>;
 
+fn form_dictionary(fields: &Pairs) -> Value {
+    let mut groups = BTreeMap::<&str, Vec<&str>>::new();
+    for (name, value) in fields {
+        groups.entry(name).or_default().push(value);
+    }
+    Value::Object(
+        groups
+            .into_iter()
+            .map(|(name, values)| {
+                let value = match values.as_slice() {
+                    [single] => Value::from(*single),
+                    _ => Value::from(values),
+                };
+                (name.to_owned(), value)
+            })
+            .collect(),
+    )
+}
+
+struct FormReplacement(BTreeMap<String, VecDeque<String>>);
+
+impl FormReplacement {
+    fn from_output(body: &Value) -> Result<Self> {
+        let fields = body.as_object().ok_or("表单 Body 必须返回字段字典")?;
+        let mut result = BTreeMap::new();
+        for (name, value) in fields {
+            let values = value
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
+            let values = values
+                .iter()
+                .map(|value| match value {
+                    Value::String(text) => Ok(text.clone()),
+                    Value::Number(_) | Value::Bool(_) => Ok(value.to_string()),
+                    _ => Err(format!(
+                        "表单字段「{name}」须为字符串、数字、布尔值或这些值的数组"
+                    )),
+                })
+                .collect::<Result<VecDeque<_>>>()?;
+            result.insert(name.clone(), values);
+        }
+        Ok(Self(result))
+    }
+
+    fn take(&mut self, name: &str) -> Option<String> {
+        self.0.get_mut(name).and_then(VecDeque::pop_front)
+    }
+
+    fn remaining(self) -> impl Iterator<Item = (String, String)> {
+        self.0
+            .into_iter()
+            .flat_map(|(name, values)| values.into_iter().map(move |value| (name.clone(), value)))
+    }
+}
+
 enum BodyOutput {
     Raw(String),
-    Form(Pairs),
+    Form(FormReplacement),
 }
 
 fn replacement_parameters(
@@ -321,9 +376,8 @@ fn replacement_parameters(
         return Err("请求参数规则只接受 params / body 两个输出字段".into());
     }
     let pairs = |value: &Value| -> Result<Pairs> {
-        serde_json::from_value(value.clone()).map_err(|_| {
-            "Params 或表单 Body 必须是 [[名称, 值], ...]，名称和值都必须是字符串".into()
-        })
+        serde_json::from_value(value.clone())
+            .map_err(|_| "Params 必须是 [[名称, 值], ...]，名称和值都必须是字符串".into())
     };
     let params = output.get("params").map(pairs).transpose()?;
     let body = match (body_kind, output.get("body")) {
@@ -331,7 +385,9 @@ fn replacement_parameters(
         ("json", Some(value)) => Some(BodyOutput::Raw(value.to_string())),
         ("text", Some(Value::String(value))) => Some(BodyOutput::Raw(value.clone())),
         ("text", Some(_)) => return Err("文本 Body 必须返回字符串".into()),
-        ("form" | "multipart", Some(value)) => Some(BodyOutput::Form(pairs(value)?)),
+        ("form" | "multipart", Some(value)) => {
+            Some(BodyOutput::Form(FormReplacement::from_output(value)?))
+        }
         _ => return Err("请先选择正文类型".into()),
     };
     Ok((params, body))
@@ -437,7 +493,7 @@ pub async fn send(
     }
     let mut form_fields = Vec::new();
     let multipart = body_kind == "multipart";
-    let mut multipart_text_replacement = None;
+    let mut form_replacement = None;
     if body_kind == "form" || multipart && rules.params.is_some() {
         let fields = if multipart {
             &values.multipart
@@ -458,13 +514,13 @@ pub async fn send(
         let input_body = match body_kind {
             "json" => body,
             "text" => Value::from(raw.as_str()),
-            "form" | "multipart" => serde_json::json!(form_fields),
+            "form" | "multipart" => form_dictionary(&form_fields),
             _ => Value::Null,
         };
         let query: Pairs = url.query_pairs().into_owned().collect();
         let input =
             serde_json::json!({ "params": query, "bodyKind": body_kind, "body": input_body });
-        let output = rules::run(&rule, input, interpreter).await?;
+        let output = rules::run(&rule, input, interpreter, rules::Diagnostics::Request).await?;
         let (params, replacement) = replacement_parameters(&output, body_kind)?;
         if let Some(params) = params {
             url.set_query(None);
@@ -475,13 +531,18 @@ pub async fn send(
         if let Some(replacement) = replacement {
             match replacement {
                 BodyOutput::Raw(value) => raw = value,
-                BodyOutput::Form(values) if multipart => multipart_text_replacement = Some(values),
-                BodyOutput::Form(values) => form_fields = values,
+                BodyOutput::Form(values) => form_replacement = Some(values),
             }
         }
     }
     if let Some((rule, interpreter)) = rules.header {
-        let output = rules::run(&rule, header_input(&headers)?, interpreter).await?;
+        let output = rules::run(
+            &rule,
+            header_input(&headers)?,
+            interpreter,
+            rules::Diagnostics::Request,
+        )
+        .await?;
         headers = replacement_headers(&output)?;
     }
     let mut builder = client
@@ -491,19 +552,22 @@ pub async fn send(
     if matches!(body_kind, "json" | "text") {
         builder = builder.body(raw);
     } else if body_kind == "form" {
+        if let Some(mut replacement) = form_replacement {
+            form_fields = form_fields
+                .into_iter()
+                .filter_map(|(name, _)| replacement.take(&name).map(|value| (name, value)))
+                .collect();
+            form_fields.extend(replacement.remaining());
+        }
         builder = builder.form(&form_fields);
     } else if multipart {
         let mut form = reqwest::multipart::Form::new();
-        let replace_text = multipart_text_replacement.is_some();
-        if let Some(fields) = multipart_text_replacement {
-            for (name, value) in fields {
-                form = form.text(name, value);
-            }
-        }
         let mut total = 0;
-        for field in values.multipart.iter().filter(|field| {
-            field.enabled && !field.name.is_empty() && (!replace_text || field.file)
-        }) {
+        for field in values
+            .multipart
+            .iter()
+            .filter(|field| field.enabled && !field.name.is_empty())
+        {
             let name = interpolate(&field.name, &variables)?;
             if field.file {
                 let value = interpolate(&field.value, &variables)?;
@@ -524,8 +588,17 @@ pub async fn send(
                     name,
                     reqwest::multipart::Part::bytes(bytes).file_name(file_name),
                 );
+            } else if let Some(replacement) = &mut form_replacement {
+                if let Some(value) = replacement.take(&name) {
+                    form = form.text(name, value);
+                }
             } else {
                 form = form.text(name, form_value(field, &variables)?);
+            }
+        }
+        if let Some(replacement) = form_replacement {
+            for (name, value) in replacement.remaining() {
+                form = form.text(name, value);
             }
         }
         builder = builder.multipart(form);
@@ -607,8 +680,8 @@ mod tests {
     fn root_requests_use_absolute_urls_and_keep_inline_query() {
         let mut request = crate::model::fixtures::root("https://example.test/v1/orders?view=list");
         request.query.push(Field {
-            name: "limit".into(),
-            value: "10".into(),
+            name: "cAmelKey".into(),
+            value: "MiXeD".into(),
             enabled: true,
             file: false,
             value_type: None,
@@ -616,7 +689,7 @@ mod tests {
         let direct = preview(None, &request).unwrap();
         assert_eq!(
             direct.url,
-            "https://example.test/v1/orders?view=list&limit=10"
+            "https://example.test/v1/orders?view=list&cAmelKey=MiXeD"
         );
         assert!(!direct.production && direct.environment_id.is_none());
         for invalid in [
@@ -741,6 +814,16 @@ mod tests {
         assert!(
             replacement_parameters(&serde_json::json!({"body": ["not text"]}), "text").is_err()
         );
+        assert!(replacement_parameters(
+            &serde_json::json!({"body": [["legacy", "value"]]}),
+            "form"
+        )
+        .is_err());
+        assert!(replacement_parameters(
+            &serde_json::json!({"body": {"tag": [["nested"]]}}),
+            "multipart"
+        )
+        .is_err());
         let (query, body) =
             replacement_parameters(&serde_json::json!({"params": []}), "multipart").unwrap();
         assert_eq!(query, Some(vec![]));
@@ -772,8 +855,7 @@ mod tests {
         assert!(form_value(&field, &variables).is_err());
     }
 
-    #[tokio::test]
-    async fn urlencoded_sends_only_its_text_fields() {
+    fn capture_form_request() -> (String, std::thread::JoinHandle<(String, Vec<u8>)>) {
         use std::io::{BufRead, BufReader, Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -793,7 +875,6 @@ mod tests {
                 }
                 headers.push_str(&line.to_lowercase());
             }
-            assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
             let length: usize = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length: "))
@@ -802,13 +883,34 @@ mod tests {
                 .unwrap();
             let mut body = vec![0; length];
             stream.read_exact(&mut body).unwrap();
-            assert_eq!(body, b"name=hello+world");
             stream
                 .get_mut()
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
                 .unwrap();
+            (headers, body)
         });
+        (url, server)
+    }
 
+    fn form_rule(code: &str) -> PreRequest {
+        PreRequest {
+            params: Some((
+                Rule {
+                    id: "form-rule".into(),
+                    name: "Form rule".into(),
+                    kind: RuleKind::Params,
+                    language: "js".into(),
+                    code: code.into(),
+                },
+                None,
+            )),
+            header: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn urlencoded_sends_only_its_text_fields() {
+        let (url, server) = capture_form_request();
         let mut request = crate::model::fixtures::root(&url);
         request.method = "POST".into();
         request.body.body_kind = "form".into();
@@ -822,7 +924,10 @@ mod tests {
         request.body.body_values.json = "invalid JSON".into();
         request.body.body_values.text = "{{UNSET}}".into();
         request.body.body_values.form = vec![
-            field("name", "hello world", false),
+            field("cAmelKey", "MiXeD Value", false),
+            field("tag", "red", false),
+            field("flag", "remove", false),
+            field("tag", "blue", false),
             field("file", "private-path", true),
         ];
         request.body.body_values.multipart = vec![field("other", "{{UNSET}}", false)];
@@ -831,12 +936,66 @@ mod tests {
             &Clients::default(),
             None,
             request,
-            PreRequest::default(),
+            form_rule(r#"function process_request({ body, bodyKind }) {
+                if (bodyKind !== "form" || body.cAmelKey !== "MiXeD Value" || body.tag.join() !== "red,blue" || "file" in body) throw Error();
+                return {body: { cAmelKey: body.cAmelKey, tag: ["green", "blue"], flag: [], active: true, page: 2 }};
+            }"#),
             None,
         )
         .await
         .unwrap();
         assert_eq!(response.status, 200);
-        server.join().unwrap();
+        let (headers, body) = server.join().unwrap();
+        assert!(headers.contains("content-type: application/x-www-form-urlencoded\r\n"));
+        assert_eq!(
+            body,
+            b"cAmelKey=MiXeD+Value&tag=green&tag=blue&active=true&page=2"
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_keeps_the_file_when_the_rule_replaces_a_same_name_text_field() {
+        let (url, server) = capture_form_request();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("attachment.txt");
+        std::fs::write(&path, "local file contents").unwrap();
+        let field = |value: &str, file| Field {
+            name: "tag".into(),
+            value: value.into(),
+            enabled: true,
+            file,
+            value_type: None,
+        };
+        let mut request = crate::model::fixtures::root(&url);
+        request.method = "POST".into();
+        request.body.body_kind = "multipart".into();
+        request.body.body_values.multipart = vec![
+            field("red", false),
+            field(path.to_str().unwrap(), true),
+            field("blue", false),
+        ];
+        let response = send(
+            &Clients::default(),
+            None,
+            request,
+            form_rule(
+                r#"function process_request({ body, bodyKind }) {
+                if (bodyKind !== "multipart" || body.tag.join() !== "red,blue") throw Error();
+                return {body: { tag: ["first", "second"], active: false }};
+            }"#,
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status, 200);
+        let (headers, body) = server.join().unwrap();
+        assert!(headers.contains("content-type: multipart/form-data; boundary="));
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(body.matches("name=\"tag\"").count(), 3);
+        assert!(body.contains("filename=\"attachment.txt\"\r\n\r\nlocal file contents"));
+        assert!(body.find("\r\n\r\nfirst").unwrap() < body.find("filename=").unwrap());
+        assert!(body.find("filename=").unwrap() < body.find("\r\n\r\nsecond").unwrap());
+        assert!(body.contains("name=\"active\"\r\n\r\nfalse"));
     }
 }

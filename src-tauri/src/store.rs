@@ -196,6 +196,55 @@ pub fn rules(connection: &Connection) -> Result<Vec<Rule>> {
     table(connection, "SELECT data FROM rules WHERE json_extract(data, '$.kind') IN ('header', 'params') ORDER BY rowid")
 }
 
+pub fn rule_references(connection: &Connection, id: &str) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(
+        "SELECT '项目「' || json_extract(data, '$.name') || '」的默认规则' FROM projects
+         WHERE ?1 IN (json_extract(data, '$.transforms.header'), json_extract(data, '$.transforms.params'))
+         UNION ALL
+         SELECT COALESCE('项目「' || json_extract(p.data, '$.name') || '」 / ', '') || '接口「' || r.name || '」'
+         FROM requests r LEFT JOIN projects p ON p.id=r.project_id
+         WHERE ?1 IN (json_extract(r.data, '$.transforms.header'), json_extract(r.data, '$.transforms.params'))
+         LIMIT 6"
+    ).map_err(db_error)?;
+    let rows = statement
+        .query_map([id], |row| row.get::<_, String>(0))
+        .map_err(db_error)?;
+    rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+}
+
+fn rule_in_use(references: &[String]) -> String {
+    let names = references
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("、");
+    let suffix = if references.len() > 5 { "等" } else { "" };
+    format!("规则正在被 {names}{suffix} 使用，请先解除引用再删除。")
+}
+
+pub fn delete_rule(connection: &mut Connection, id: &str) -> Result<()> {
+    let transaction = connection.transaction().map_err(db_error)?;
+    let references = rule_references(&transaction, id)?;
+    if !references.is_empty() {
+        return Err(rule_in_use(&references));
+    }
+    transaction
+        .execute("DELETE FROM trusted WHERE rule_id=?1", [id])
+        .map_err(db_error)?;
+    transaction
+        .execute("DELETE FROM rules WHERE id=?1", [id])
+        .map_err(db_error)?;
+    transaction.commit().map_err(db_error)
+}
+
+pub fn require_rules(connection: &Connection, transforms: &TransformRules) -> Result<()> {
+    for id in transforms.ids() {
+        rule(connection, id).map_err(|_| "所选规则已不存在，请在前置处理里重新选择")?;
+    }
+    Ok(())
+}
+
 pub fn save_project(connection: &Connection, project: &Project) -> Result<()> {
     project.validate()?;
     let mut statement = connection
@@ -366,6 +415,42 @@ pub fn save_background(connection: &Connection, image: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_deletion_requires_removing_project_and_request_references() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut connection =
+            open_cipher(&directory.path().join("rules.db"), &"ab".repeat(32)).unwrap();
+        let rule = Rule {
+            id: "shared".into(),
+            name: "Shared rule".into(),
+            kind: RuleKind::Params,
+            language: "js".into(),
+            code: "function process_request() { return {}; }".into(),
+        };
+        let (mut project, mut request) = crate::model::fixtures::sample();
+        project.transforms.params = Some(rule.id.clone());
+        request.transforms.params = Some(rule.id.clone());
+        save_rule(&connection, &rule).unwrap();
+        connection
+            .execute("INSERT INTO trusted VALUES (?1, 'digest')", [&rule.id])
+            .unwrap();
+        save_project(&connection, &project).unwrap();
+        save_request(&connection, &request).unwrap();
+        let error = delete_rule(&mut connection, &rule.id).unwrap_err();
+        assert!(error.contains(&project.name) && error.contains(&request.name));
+        project.transforms.params = None;
+        save_project(&connection, &project).unwrap();
+        assert!(delete_rule(&mut connection, &rule.id).is_err());
+        request.transforms.params = None;
+        save_request(&connection, &request).unwrap();
+        delete_rule(&mut connection, &rule.id).unwrap();
+        assert!(rules(&connection).unwrap().is_empty());
+        let trust: i64 = connection
+            .query_row("SELECT COUNT(*) FROM trusted", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(trust, 0);
+    }
 
     #[test]
     fn older_preferences_default_to_an_expanded_sidebar() {

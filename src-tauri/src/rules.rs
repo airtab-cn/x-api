@@ -11,6 +11,12 @@ use std::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const LIMIT: u64 = 256 * 1024;
+const STDERR_LIMIT: usize = 8 * 1024;
+
+pub enum Diagnostics {
+    Request,
+    Sample,
+}
 
 pub fn digest(rule: &Rule) -> String {
     let mut hasher = Sha256::new();
@@ -52,7 +58,63 @@ fn javascript(code: String, input: String) -> Result<String> {
     })
 }
 
-async fn external(language: &str, code: &str, input: &str, interpreter: &str) -> Result<String> {
+fn interpreter_failure(
+    language: &str,
+    exit: Option<i32>,
+    stderr: &str,
+    code_lines: usize,
+    diagnostics: Diagnostics,
+) -> String {
+    let (name, line_marker, prefix_lines) = if language == "python" {
+        ("Python", "process.py\", line ", 2)
+    } else {
+        ("Bash", "process.sh: line ", 0)
+    };
+    let mut message = format!(
+        "执行失败（{name}{}）",
+        exit.map_or_else(|| " 异常退出".into(), |code| format!(" 退出码 {code}"))
+    );
+    if language == "python" {
+        let exception = stderr.lines().rev().find_map(|line| {
+            let kind = line.split(':').next()?;
+            (kind.len() <= 64
+                && kind
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+                && (kind.ends_with("Error") || kind.ends_with("Exception") || kind == "SystemExit"))
+                .then_some(kind)
+        });
+        if let Some(kind) = exception {
+            message.push_str(&format!(" · {kind}"));
+        }
+    }
+    if let Some(line) = stderr.lines().rev().find_map(|trace| {
+        let (_, after) = trace.rsplit_once(line_marker)?;
+        let number: usize = after
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        number
+            .checked_sub(prefix_lines)
+            .filter(|line| (1..=code_lines).contains(line))
+    }) {
+        message.push_str(&format!(" · 规则第 {line} 行"));
+    }
+    if matches!(diagnostics, Diagnostics::Sample) && !stderr.trim().is_empty() {
+        message.push_str("\n\n");
+        message.push_str(stderr.trim());
+    }
+    message
+}
+
+async fn external(
+    language: &str,
+    code: &str,
+    input: &str,
+    interpreter: &str,
+    diagnostics: Diagnostics,
+) -> Result<String> {
     let executable = Path::new(interpreter);
     if !executable.is_absolute() || !executable.is_file() {
         return Err("请在规则库选择本机解释器的绝对路径".into());
@@ -75,7 +137,7 @@ async fn external(language: &str, code: &str, input: &str, interpreter: &str) ->
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(not(target_os = "windows"))]
     command
@@ -96,14 +158,13 @@ async fn external(language: &str, code: &str, input: &str, interpreter: &str) ->
     let mut child = command.arg(&path).spawn().map_err(|_| "无法启动解释器")?;
     let mut stdin = child.stdin.take().ok_or("无法传入规则参数")?;
     let stdout = child.stdout.take().ok_or("无法读取规则输出")?;
+    let mut stderr = child.stderr.take().ok_or("无法读取解释器错误")?;
     let process = async {
         let send = async {
-            stdin
-                .write_all(input.as_bytes())
-                .await
-                .map_err(|_| "无法传入规则参数")?;
+            let result = stdin.write_all(input.as_bytes()).await;
             drop(stdin);
-            Ok::<_, &str>(())
+            // A script can exit before reading stdin. Keep reading its diagnostics in that case.
+            Ok::<_, &str>(result)
         };
         let read = async {
             let mut bytes = Vec::new();
@@ -117,19 +178,49 @@ async fn external(language: &str, code: &str, input: &str, interpreter: &str) ->
             }
             Ok(bytes)
         };
-        let (_, output) = tokio::try_join!(send, read)?;
-        if !child.wait().await.map_err(|_| "解释器异常退出")?.success() {
-            return Err("解释器执行失败；请检查脚本");
+        let read_errors = async {
+            let mut tail = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let length = stderr
+                    .read(&mut chunk)
+                    .await
+                    .map_err(|_| "无法读取解释器错误")?;
+                if length == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..length]);
+                let excess = tail.len().saturating_sub(STDERR_LIMIT);
+                tail.drain(..excess);
+            }
+            Ok::<_, &str>(tail)
+        };
+        let (sent, output, stderr) =
+            tokio::try_join!(send, read, read_errors).map_err(str::to_string)?;
+        let status = child.wait().await.map_err(|_| "解释器异常退出")?;
+        if !status.success() {
+            return Err(interpreter_failure(
+                language,
+                status.code(),
+                &String::from_utf8_lossy(&stderr),
+                code.lines().count(),
+                diagnostics,
+            ));
         }
-        String::from_utf8(output).map_err(|_| "规则输出不是 UTF-8")
+        sent.map_err(|_| "无法传入规则参数")?;
+        String::from_utf8(output).map_err(|_| "规则输出不是 UTF-8".into())
     };
     tokio::time::timeout(Duration::from_secs(4), process)
         .await
         .map_err(|_| "本机规则执行超时")?
-        .map_err(str::to_string)
 }
 
-pub async fn run(rule: &Rule, input: Value, interpreter: Option<String>) -> Result<Value> {
+pub async fn run(
+    rule: &Rule,
+    input: Value,
+    interpreter: Option<String>,
+    diagnostics: Diagnostics,
+) -> Result<Value> {
     rule.validate()?;
     if !input.is_object() {
         return Err("规则输入必须是 JSON 对象".into());
@@ -149,8 +240,16 @@ pub async fn run(rule: &Rule, input: Value, interpreter: Option<String>) -> Resu
             &rule.code,
             &input,
             interpreter.as_deref().ok_or("尚未配置本机解释器")?,
+            diagnostics,
         )
-        .await?
+        .await
+        .map_err(|error| {
+            let kind = match rule.kind {
+                RuleKind::Header => "Header",
+                RuleKind::Params => "请求参数",
+            };
+            format!("{kind}规则「{}」：{error}", rule.name)
+        })?
     };
     if output.len() as u64 > LIMIT {
         return Err("规则输出超过 256 KiB".into());
@@ -165,6 +264,33 @@ pub async fn run(rule: &Rule, input: Value, interpreter: Option<String>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_diagnostics_identify_the_rule_line_without_stderr_values() {
+        let trace = "Traceback (most recent call last):\n  File \"/tmp/process.py\", line 5, in process_request\nKeyError: 'sample-only value'\n";
+        let summary = interpreter_failure("python", Some(1), trace, 7, Diagnostics::Request);
+        assert!(summary.contains("KeyError · 规则第 3 行"));
+        assert!(!summary.contains("sample-only value"));
+        let details = interpreter_failure("python", Some(1), trace, 7, Diagnostics::Sample);
+        assert!(details.contains("KeyError: 'sample-only value'"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collects_stderr_when_a_script_exits_before_reading_its_input() {
+        let code = "process_request() {\n  printf 'sample diagnostic\\n' >&2\n  exit 17\n}";
+        let error = external(
+            "bash",
+            code,
+            &"x".repeat(128 * 1024),
+            "/bin/bash",
+            Diagnostics::Sample,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("退出码 17"));
+        assert!(error.contains("sample diagnostic"));
+    }
 
     #[test]
     fn changing_rule_kind_changes_its_trust_digest() {

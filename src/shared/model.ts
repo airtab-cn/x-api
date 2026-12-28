@@ -57,6 +57,7 @@ export const ruleKindLabels = { header: "Header", params: "请求参数" };
 export const ruleSamples = {
   header: { "x-client": "demo", "x-token": "sample-only" },
   params: { params: [["page", "1"]], bodyKind: "json", body: { item: "demo" } },
+  form: { params: [["page", "1"]], bodyKind: "form", body: { userId: "42", tag: ["red", "blue"] } },
 };
 
 export function ruleTemplate(kind: RuleKind, language: Rule["language"]) {

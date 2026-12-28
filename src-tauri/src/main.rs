@@ -123,12 +123,16 @@ fn load_request(state: State<'_, Workspace>, id: String) -> Result<Request> {
 
 #[tauri::command]
 fn save_project(state: State<'_, Workspace>, project: Project) -> Result<()> {
-    store::save_project(&*state.store()?.conn()?, &project)
+    let connection = state.store()?.conn()?;
+    store::require_rules(&connection, &project.transforms)?;
+    store::save_project(&connection, &project)
 }
 
 #[tauri::command]
 fn save_request(state: State<'_, Workspace>, request: Request) -> Result<()> {
-    store::save_request(&*state.store()?.conn()?, &request)
+    let connection = state.store()?.conn()?;
+    store::require_rules(&connection, &request.transforms)?;
+    store::save_request(&connection, &request)
 }
 
 #[tauri::command]
@@ -233,6 +237,17 @@ fn list_rules(state: State<'_, Workspace>) -> Result<Vec<Rule>> {
 }
 
 #[tauri::command]
+fn rule_references(state: State<'_, Workspace>, id: String) -> Result<Vec<String>> {
+    store::rule_references(&*state.store()?.conn()?, &id)
+}
+
+#[tauri::command]
+fn delete_rule(state: State<'_, Workspace>, id: String) -> Result<()> {
+    let mut connection = state.store()?.conn()?;
+    store::delete_rule(&mut connection, &id)
+}
+
+#[tauri::command]
 fn save_rule(state: State<'_, Workspace>, rule: Rule) -> Result<()> {
     let mut connection = state.store()?.conn()?;
     let transaction = connection.transaction().map_err(store::db_error)?;
@@ -292,7 +307,13 @@ async fn test_rule(state: State<'_, Workspace>, id: String, input: Value) -> Res
         let runner = interpreter(&connection, &rule.language)?;
         (rule, runner)
     };
-    let output = rules::run(&rule, input.clone(), runner).await?;
+    if rule.kind == RuleKind::Params
+        && matches!(input["bodyKind"].as_str(), Some("form" | "multipart"))
+        && !input["body"].is_object()
+    {
+        return Err("表单样例的 Body 必须是字段字典".into());
+    }
+    let output = rules::run(&rule, input.clone(), runner, rules::Diagnostics::Sample).await?;
     http::validate_rule_output(&rule, &input, &output)?;
     Ok(output)
 }
@@ -542,6 +563,8 @@ fn main() {
             get_interpreter,
             list_rules,
             save_rule,
+            rule_references,
+            delete_rule,
             trust_rule,
             rule_trusted,
             test_rule,

@@ -5,7 +5,7 @@ import { ChevronDown, ChevronRight, CircleHelp, Code2, Database, Download, Palet
 import { useEffect, useLayoutEffect, useState } from "react";
 import { AppearanceFields, type AppearancePreview } from "./appearance";
 import { defaultAppearance, type BackupPreview, type Initial, type Preferences, type Project, type Rule, type RuleKind, type Update, defaults, environment, kinds, platforms, ruleKindLabels, ruleSamples, ruleTemplate, tag, uid } from "../shared/model";
-import { EnvironmentMark, Method, Modal, PlatformIcon, RequestOptions, TransformRuleFields, Variables } from "./widgets";
+import { EnvironmentMark, Method, Modal, PlatformIcon, RequestOptions, TransformRuleFields, Variables, verbatimInput } from "./widgets";
 import { SelectMenu } from "./select-menu";
 
 export type Run = (action: () => Promise<void>) => Promise<void>;
@@ -18,7 +18,7 @@ const languages = [
 
 export function ProjectEditor({ initial, close, commit, remove, rules, openRules, run }: {
   initial: Project; close: () => void; commit: (project: Project) => Promise<void>; remove?: () => Promise<void>;
-  rules: Rule[]; openRules: () => void; run: Run;
+  rules: Rule[]; openRules: (project: Project) => void; run: Run;
 }) {
   const [draft, setDraft] = useState(initial);
   const [tagId, setTagId] = useState(initial.defaultTag ?? initial.tags[0]?.id);
@@ -96,7 +96,7 @@ export function ProjectEditor({ initial, close, commit, remove, rules, openRules
           <h3>默认前置规则</h3>
           <p className="muted">每类可选一条，按下方顺序执行。接口可以覆盖项目的默认选择。</p>
           <TransformRuleFields value={draft.transforms} rules={rules} change={(transforms) => patch({ transforms })} />
-          <button type="button" className="subtle" onClick={openRules}>打开规则库</button>
+          <button type="button" className="subtle" onClick={() => openRules(draft)}>打开规则库</button>
         </section>
       </div>
       <footer className="dialog-footer">
@@ -116,12 +116,17 @@ const ruleExamples = {
     output: '{"params":[["page","2"]], "body":{"item":"demo", "check":"demo"}}',
     change: "把 Params 的 page 改成 2，在 Body 中保留 item 并新增 check。",
   },
+  form: {
+    output: '{"body":{"userId":43,"tag":["green","blue"],"active":true}}',
+    change: "发送 userId=43、两条 tag 和 active=true，查询参数沿用原值。",
+  },
 };
 
-function RuleExample({ kind }: { kind: RuleKind }) {
+function RuleExample({ kind, formKind = "form" }: { kind: keyof typeof ruleSamples; formKind?: string }) {
   const example = ruleExamples[kind];
+  const input = kind === "form" ? { ...ruleSamples.form, bodyKind: formKind } : ruleSamples[kind];
   return <dl className="rule-example">
-    <dt>传给规则</dt><dd><code>{JSON.stringify(ruleSamples[kind])}</code></dd>
+    <dt>传给规则</dt><dd><code>{JSON.stringify(input)}</code></dd>
     <dt>规则返回</dt><dd><code>{example.output}</code></dd>
     <dt>发送效果</dt><dd>{example.change}</dd>
   </dl>;
@@ -139,7 +144,12 @@ export function RuleHelp({ close }: { close: () => void }) {
       <section className="settings-section"><h3>请求参数 · Params 和 Body</h3>
         <p>同一个函数会收到 <code>params</code>（URL 查询参数）和 <code>body</code>（请求正文），可以结合两部分的数据来计算。<strong>返回哪一部分，就整体替换哪一部分。</strong> 例如，只返回更新后的 <code>body</code>，查询参数就沿用原值。两部分都需要更新时，一起返回。</p>
         <RuleExample kind="params" />
-        <p className="muted">用输入中的 <code>bodyKind</code> 判断正文类型。查询参数和表单字段用 <code>[[名称, 值], …]</code> 表示，名称和值都是字符串。JSON 正文用 JSON 值，纯文本正文用字符串。Multipart 的上传文件照常发送，只有文本字段交给规则处理。</p>
+        <p className="muted">用 <code>bodyKind</code> 判断正文类型。查询参数用 <code>[[名称, 值], …]</code> 表示。JSON 正文用 JSON 值，纯文本正文用字符串。</p>
+      </section>
+      <section className="settings-section"><h3>表单 Body</h3>
+        <p><code>form</code> 和 <code>multipart</code> 都传入字段字典。单个值是字符串，同名字段用数组表示。可返回字符串、数字、布尔值或这些值的数组。空数组移除该字段。</p>
+        <RuleExample kind="form" />
+        <p className="muted">返回表单 Body 会整体替换非文件字段。Multipart 的文件交给应用上传。发送 JSON 对象或数组作为单个表单值时，先将它序列化为字符串。</p>
       </section>
       <section className="settings-section"><h3>函数约定</h3>
         <p>函数名固定为 <code>process_request</code>。JavaScript 和 Python 接收对象或字典，并同步返回处理结果。Bash 使用同名函数，从标准输入读取 JSON，只向标准输出写结果 JSON。</p>
@@ -150,25 +160,54 @@ export function RuleHelp({ close }: { close: () => void }) {
   </Modal>;
 }
 
-export function RuleLibrary({ rules, reload, close, run, openHelp }: { rules: Rule[]; reload: () => Promise<void>; close: () => void; run: Run; openHelp: () => void }) {
+export function RuleLibrary({ rules, reload, close, run, openHelp, draftReferences }: {
+  rules: Rule[]; reload: () => Promise<void>; close: () => void; run: Run; openHelp: () => void; draftReferences: (id: string) => string[];
+}) {
   const [draft, setDraft] = useState<Rule | null>(() => rules[0] ?? null);
   const [expanded, setExpanded] = useState({ header: true, params: true });
   const [trust, setTrust] = useState(false);
   const [sample, setSample] = useState(() => draft ? JSON.stringify(ruleSamples[draft.kind], null, 2) : "");
+  const [sampleKind, setSampleKind] = useState("json");
   const [output, setOutput] = useState("");
   const [interpreter, setInterpreter] = useState("");
+  const [removing, setRemoving] = useState(false);
   const saved = rules.find((rule) => rule.id === draft?.id);
   const unchanged = !!draft && !!saved && saved.name === draft.name && saved.language === draft.language && saved.code === draft.code;
   const dirty = !!draft && (saved ? !unchanged : !!draft.name.trim() || draft.language !== "js" || draft.code !== ruleTemplate(draft.kind, "js"));
   async function canLeaveRule() {
     return !dirty || await confirmAction("规则有未保存的修改，放弃修改？");
   }
-  async function editRule(rule: Rule) {
-    if (rule.id === draft?.id || !await canLeaveRule()) return;
-    setExpanded((current) => ({ ...current, [rule.kind]: true }));
+  function selectRule(rule: Rule | null) {
+    if (rule) setExpanded((current) => ({ ...current, [rule.kind]: true }));
     setDraft(rule);
-    setSample(JSON.stringify(ruleSamples[rule.kind], null, 2));
+    setSampleKind("json");
+    setSample(rule ? JSON.stringify(ruleSamples[rule.kind], null, 2) : "");
     setOutput("");
+  }
+  async function editRule(rule: Rule) {
+    if (removing || rule.id === draft?.id || !await canLeaveRule()) return;
+    selectRule(rule);
+  }
+  async function removeRule() {
+    if (!draft || removing) return;
+    setRemoving(true);
+    try {
+      if (saved) {
+        const usedBy = [...new Set([
+          ...await invoke<string[]>("rule_references", { id: saved.id }),
+          ...draftReferences(saved.id),
+        ])];
+        if (usedBy.length) {
+          throw new Error(`规则正在被 ${usedBy.slice(0, 5).join("、")}${usedBy.length > 5 ? "等" : ""} 使用，请先解除引用再删除。`);
+        }
+        if (!await confirmAction(`删除规则「${saved.name}」？此操作不可撤销。`, "删除")) return;
+        await invoke("delete_rule", { id: saved.id });
+        selectRule(rules.find((rule) => rule.id !== saved.id && rule.kind === saved.kind) ?? rules.find((rule) => rule.id !== saved.id) ?? null);
+        await reload();
+      } else if (await canLeaveRule()) {
+        selectRule(rules[0] ?? null);
+      }
+    } finally { setRemoving(false); }
   }
   function newRule(kind: RuleKind) {
     void run(() => editRule({ id: uid(), name: "", kind, language: "js", code: ruleTemplate(kind, "js") }));
@@ -181,7 +220,7 @@ export function RuleLibrary({ rules, reload, close, run, openHelp }: { rules: Ru
     if (draft.language !== "js") void invoke<string | null>("get_interpreter", { language: draft.language }).then((path) => { if (active) setInterpreter(path ?? ""); }).catch(() => {});
     return () => { active = false; };
   }, [draft?.id, draft?.language, draft?.code, unchanged]);
-  return <Modal title="规则库" close={() => void run(async () => { if (await canLeaveRule()) close(); })}>
+  return <Modal title="规则库" close={() => void run(async () => { if (!removing && await canLeaveRule()) close(); })}>
     <div className="modal-layout rule-library"><nav className="modal-nav rule-list" aria-label="规则列表">
       <p className="muted rule-list-hint">每组可创建多条规则</p>
       {(["header", "params"] as const).map((kind) => {
@@ -208,7 +247,10 @@ export function RuleLibrary({ rules, reload, close, run, openHelp }: { rules: Ru
         </section>;
       })}
     </nav>{draft ? <section className="dialog-scroll form-stack" aria-label="规则编辑器">
-      <div className="between"><h3>{saved ? "编辑规则" : "新建规则"}</h3><span className="rule-type">{ruleKindLabels[draft.kind]}</span></div>
+      <div className="between"><h3>{saved ? "编辑规则" : "新建规则"}</h3><div className="inline-actions">
+        <span className="rule-type">{ruleKindLabels[draft.kind]}</span>
+        <button type="button" className="danger-text" disabled={removing} onClick={() => void run(removeRule)}><Trash2 size={14} />{saved ? "删除规则" : "放弃草稿"}</button>
+      </div></div>
       <p className="muted">{draft.kind === "header"
         ? "把当前请求头交给函数计算。替换或添加字段后，返回完整的 Header。"
         : "函数可以结合 Params 和 Body 计算。返回更新后的 Params、Body 或两者，省略的部分沿用原值。"}</p>
@@ -232,22 +274,35 @@ export function RuleLibrary({ rules, reload, close, run, openHelp }: { rules: Ru
       <div className="rule-code-guide">
         <div className="between"><strong>固定函数 <code>process_request</code></strong><button type="button" className="icon-button" aria-label="规则库说明" title="规则库说明" onClick={openHelp}><CircleHelp size={15} /></button></div>
         <p className="muted">{draft.language === "bash" ? "标准输入 / 输出均为 JSON 对象。" : "接收一个对象，同步返回一个对象。"}</p>
-        <RuleExample kind={draft.kind} />
+        <RuleExample kind={draft.kind === "params" && sampleKind !== "json" ? "form" : draft.kind} formKind={sampleKind} />
       </div>
-      <label className="form-stack">规则代码<textarea className="code-input" rows={8} spellCheck={false} value={draft.code} onChange={(event) => setDraft({ ...draft, code: event.target.value })} /></label>
+      <label className="form-stack">规则代码<textarea {...verbatimInput} className="code-input" rows={8} value={draft.code} onChange={(event) => setDraft({ ...draft, code: event.target.value })} /></label>
       <div className="inline-actions">
-        <button className="primary" disabled={!draft.name.trim() || unchanged} onClick={() => void run(async () => { await invoke("save_rule", { rule: draft }); await reload(); })}>保存规则</button>
-        <button disabled={!unchanged} onClick={() => void run(async () => {
+        <button className="primary" disabled={removing || !draft.name.trim() || unchanged} onClick={() => void run(async () => { await invoke("save_rule", { rule: draft }); await reload(); })}>保存规则</button>
+        <button disabled={removing || !unchanged} onClick={() => void run(async () => {
           if (!trust && !await confirmAction(draft.language === "js" ? "信任当前代码版本？请先审查代码。" : "信任当前代码版本？本机脚本可以访问文件和网络。")) return;
           await invoke("trust_rule", { id: draft.id, trusted: !trust }); setTrust(!trust);
         })}>{trust ? "撤销信任" : "信任当前版本"}</button>
       </div>
       <section className="rule-test form-stack">
-        <label className="form-stack">样例输入 JSON<textarea spellCheck={false} className="code-input" rows={4} value={sample} onChange={(event) => setSample(event.target.value)} /></label>
+        {draft.kind === "params" && <div className="form-row"><span>样例正文类型</span>
+          <SelectMenu label="样例正文类型" value={sampleKind} options={[
+            { value: "json", label: "JSON" }, { value: "form", label: "x-www-form-urlencoded" }, { value: "multipart", label: "form-data" },
+          ]} change={(kind) => {
+            setSampleKind(kind);
+            setSample(JSON.stringify(kind === "json" ? ruleSamples.params : { ...ruleSamples.form, bodyKind: kind }, null, 2));
+            setOutput("");
+          }} />
+        </div>}
+        <label className="form-stack">样例输入 JSON<textarea {...verbatimInput} className="code-input" rows={4} value={sample} onChange={(event) => setSample(event.target.value)} /></label>
         <div className="inline-actions">
           <button disabled={!trust || !unchanged} onClick={() => void run(async () => {
             setOutput("");
-            setOutput(JSON.stringify(await invoke("test_rule", { id: draft.id, input: JSON.parse(sample) }), null, 2));
+            try {
+              setOutput(JSON.stringify(await invoke("test_rule", { id: draft.id, input: JSON.parse(sample) }), null, 2));
+            } catch (error) {
+              setOutput(error instanceof Error ? error.message : String(error));
+            }
           })}>测一下</button>
           <span className="muted">只使用样例，不发送请求</span>
         </div>

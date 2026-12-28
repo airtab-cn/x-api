@@ -50,6 +50,7 @@ export function Modal({ title, children, close, drawer = false }: { title: strin
 const formTypes = [{ value: "text", label: "文本" }, { value: "number", label: "数字" },
   { value: "boolean", label: "布尔值" }, { value: "json", label: "JSON" }];
 const multipartTypes = [...formTypes, { value: "file", label: "文件" }];
+export const verbatimInput = { autoCapitalize: "none", autoCorrect: "off", spellCheck: false };
 
 export function Fields({ items, change, formKind, columnGroup = "fields" }: {
   items: Field[]; change: (items: Field[], committed?: boolean) => void; formKind?: "form" | "multipart"; columnGroup?: string;
@@ -74,7 +75,7 @@ export function Fields({ items, change, formKind, columnGroup = "fields" }: {
       const isFile = formKind === "multipart" && field.file;
       return <div className="field-row" key={index}>
       <input aria-label={`启用第 ${index + 1} 项`} type="checkbox" checked={field.enabled} onChange={(event) => edit(index, { enabled: event.target.checked }, true)} />
-      <input aria-label="字段名称" value={field.name} onChange={(event) => edit(index, { name: event.target.value })} placeholder="name" />
+      <input {...verbatimInput} aria-label="字段名称" value={field.name} onChange={(event) => edit(index, { name: event.target.value })} placeholder="name" />
       {formKind && <SelectMenu label="字段类型" value={isFile ? "file" : field.valueType ?? "text"}
         change={(kind) => {
           const file = kind === "file";
@@ -88,9 +89,9 @@ export function Fields({ items, change, formKind, columnGroup = "fields" }: {
         }}>{field.value.split(/[\\/]/).pop() || "选择文件…"}</button> :
         formKind && field.valueType === "boolean" ? <SelectMenu label="字段值" value={field.value}
           change={(value) => edit(index, { value }, true)} options={[{ value: "true", label: "true" }, { value: "false", label: "false" }]} /> :
-        formKind && field.valueType === "json" ? <textarea className="code-input" rows={2} aria-label="字段值" value={field.value}
-          onChange={(event) => edit(index, { value: event.target.value })} placeholder='{"key":"value"}' spellCheck={false} /> :
-          <input aria-label="字段值" value={field.value} onChange={(event) => edit(index, { value: event.target.value })}
+        formKind && field.valueType === "json" ? <textarea {...verbatimInput} className="code-input" rows={2} aria-label="字段值" value={field.value}
+          onChange={(event) => edit(index, { value: event.target.value })} placeholder='{"key":"value"}' /> :
+          <input {...verbatimInput} aria-label="字段值" value={field.value} onChange={(event) => edit(index, { value: event.target.value })}
             inputMode={formKind && field.valueType === "number" ? "decimal" : undefined} placeholder={formKind && field.valueType === "number" ? "0" : "value"} />}
       <button className="icon-button" title="移除字段" aria-label="移除字段" onClick={() => change(items.filter((_, at) => at !== index), true)}><Trash2 size={14} /></button>
     </div>; })}
@@ -102,8 +103,8 @@ export function Variables({ values, change }: { values: Variable[]; change: (ite
   const edit = (index: number, patch: Partial<Variable>) => change(values.map((item, at) => at === index ? { ...item, ...patch } : item));
   return <div className="variables">
     {values.map((value, index) => <div className="variable-row" key={index}>
-      <input placeholder="变量名" aria-label="变量名" value={value.name} onChange={(event) => edit(index, { name: event.target.value })} />
-      <input placeholder={value.secret ? "密钥值" : "值"} aria-label="变量值" type={value.secret ? "password" : "text"} value={value.value} onChange={(event) => edit(index, { value: event.target.value })} />
+      <input {...verbatimInput} placeholder="变量名" aria-label="变量名" value={value.name} onChange={(event) => edit(index, { name: event.target.value })} />
+      <input {...verbatimInput} placeholder={value.secret ? "密钥值" : "值"} aria-label="变量值" type={value.secret ? "password" : "text"} value={value.value} onChange={(event) => edit(index, { value: event.target.value })} />
       <label className="check"><input type="checkbox" checked={value.secret} onChange={(event) => edit(index, { secret: event.target.checked })} />保密</label>
       <button type="button" className="icon-button" title="移除变量" aria-label="移除变量" onClick={() => change(values.filter((_, at) => at !== index))}><Trash2 size={14} /></button>
     </div>)}

@@ -5,7 +5,7 @@ import { methods, optionDefaults, type BodyKind, type Endpoint, type History, ty
 import type { Run } from "./panels";
 import { ResizeHandle, useLayoutSize } from "./resize";
 import { SelectMenu } from "./select-menu";
-import { EnvironmentMark, Fields, PlatformIcon, RequestOptions, TransformRuleFields } from "./widgets";
+import { EnvironmentMark, Fields, PlatformIcon, RequestOptions, TransformRuleFields, verbatimInput } from "./widgets";
 
 const tabs = ["Params", "Headers", "Body", "Auth", "前置处理", "选项"];
 const bytes = (size: number) => size >= 1024 ? `${(size / 1024).toFixed(1)} KiB` : `${size} B`;
@@ -88,8 +88,8 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
       </div>}
       <div className="sendbar"><div className="address">
         <SelectMenu className="request-method" label="请求方法" value={draft.method} change={(method) => patch({ method }, true)} options={methodOptions} />
-        <textarea rows={1} aria-label={project ? "接口路径" : "请求 URL"} placeholder={project ? "/products/42" : "https://example.com/products/42"}
-          value={draft.path} spellCheck={false} onChange={(event) => patch({ path: event.target.value.replace(/[\r\n]/g, "") })}
+        <textarea {...verbatimInput} rows={1} aria-label={project ? "接口路径" : "请求 URL"} placeholder={project ? "/products/42" : "https://example.com/products/42"}
+          value={draft.path} onChange={(event) => patch({ path: event.target.value.replace(/[\r\n]/g, "") })}
           onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); if (!busy) send(); } }} />
       </div><button className="send-request" disabled={busy && !stop} onClick={busy ? stop : send}>{busy ? (stop ? "取消请求" : "准备发送…") : "发送"}</button></div>
       <div className={previewError ? "resolved warning" : "resolved"} title={preview?.url}>{preview?.url || previewError || (project || draft.path.trim() ? "正在解析地址…" : "请输入完整的 HTTP(S) 地址")}</div>
@@ -116,8 +116,8 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
             tabIndex={bodyKind === value ? 0 : -1} className={bodyKind === value ? "active" : ""}
             title={title} onClick={() => patch({ bodyKind: value }, true)}>{label}</button>)}</div>
           <div role="tabpanel" className="form-stack" id={bodyPanelId} aria-labelledby={bodyTabId(bodyKind)}>
-            {(bodyKind === "json" || bodyKind === "text") && <textarea key={bodyKind} className="code-input" rows={8} aria-label="请求正文"
-              placeholder={bodyKind === "json" ? "{}" : "请求正文"} spellCheck={false} value={bodyValues[bodyKind]}
+            {(bodyKind === "json" || bodyKind === "text") && <textarea {...verbatimInput} key={bodyKind} className="code-input" rows={8} aria-label="请求正文"
+              placeholder={bodyKind === "json" ? "{}" : "请求正文"} value={bodyValues[bodyKind]}
               onChange={(event) => patch({ bodyValues: { ...bodyValues, [bodyKind]: event.target.value } })} />}
             {(bodyKind === "form" || bodyKind === "multipart") && <Fields key={bodyKind} items={bodyValues[bodyKind]} formKind={bodyKind}
               change={(fields, committed) => patch({ bodyValues: { ...bodyValues, [bodyKind]: fields } }, committed)} />}
@@ -126,8 +126,8 @@ export function RequestEditor({ draft, project, preview, previewError, view, cha
         {active === "Auth" && <div className="form-stack">
           <div className="form-row"><span>认证方式</span><SelectMenu label="认证方式" value={draft.authKind}
             change={(authKind) => patch({ authKind }, true)} options={authOptions} /></div>
-          {["basic", "key"].includes(draft.authKind) && <label className="form-row">{draft.authKind === "basic" ? "用户名" : "Header 名称"} <input value={draft.authName} onChange={(event) => patch({ authName: event.target.value })} /></label>}
-          {draft.authKind !== "none" && <label className="form-row">认证值 <input type="password" autoComplete="off" placeholder="{{TOKEN}}" value={draft.authValue} onChange={(event) => patch({ authValue: event.target.value })} /></label>}
+          {["basic", "key"].includes(draft.authKind) && <label className="form-row">{draft.authKind === "basic" ? "用户名" : "Header 名称"} <input {...verbatimInput} value={draft.authName} onChange={(event) => patch({ authName: event.target.value })} /></label>}
+          {draft.authKind !== "none" && <label className="form-row">认证值 <input {...verbatimInput} type="password" autoComplete="off" placeholder="{{TOKEN}}" value={draft.authValue} onChange={(event) => patch({ authValue: event.target.value })} /></label>}
         </div>}
         {active === "前置处理" && <div className="form-stack">
           <div className="form-row"><span>规则选择</span><SelectMenu label="规则选择" value={ruleMode}

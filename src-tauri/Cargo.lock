@@ -6173,7 +6173,7 @@ dependencies = [
 
 [[package]]
 name = "x-api"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "age",
  "hex",

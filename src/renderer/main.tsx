@@ -92,7 +92,7 @@ function App() {
   const [settings, setSettings] = useState("");
   const [background, setBackground] = useState<string | null>(null);
   const [appearancePreview, setAppearancePreview] = useState<AppearancePreview | null>(null);
-  const [library, setLibrary] = useState(false);
+  const [library, setLibrary] = useState<{ project?: Project } | null>(null);
   const [ruleHelp, setRuleHelp] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewError, setPreviewError] = useState("");
@@ -446,7 +446,7 @@ function App() {
       </div>
       <div className="sidebar-footer">
         <div className="rule-library-entry">
-          <button className="subtle" disabled={!data} title="规则库" aria-label="规则库" onClick={() => setLibrary(true)}><Code2 size={17} />{!collapsed && "规则库"}</button>
+          <button className="subtle" disabled={!data} title="规则库" aria-label="规则库" onClick={() => setLibrary({})}><Code2 size={17} />{!collapsed && "规则库"}</button>
           <button className="icon-button" title="规则库说明" aria-label="规则库说明" onClick={() => setRuleHelp(true)}><CircleHelp size={15} /></button>
         </div>
         <button className="subtle" disabled={!data} title="设置" aria-label="设置" onClick={() => setSettings("appearance")}><Settings size={17} />{!collapsed && "设置"}</button>
@@ -499,7 +499,7 @@ function App() {
         patch={(change, committed) => {
           updateTab(draft.id, (tab) => ({ ...tab, draft: { ...tab.draft, ...change } }));
           if (committed) autoSave(draft.id);
-        }} saveOnBlur={() => autoSave(draft.id)} rules={rules} openRules={() => setLibrary(true)}
+        }} saveOnBlur={() => autoSave(draft.id)} rules={rules} openRules={() => setLibrary({})}
         save={() => void run(() => saveDraft(draft.id))} send={() => void run(sendDraft)} busy={busy} response={activeTab.response} run={run}
         changeEnvironment={(tag, id) => void run(() => setEnvironment(tag, id))}
         stop={activeTab.sending ? () => void run(() => invoke("cancel_request", { operation: activeTab.operation })) : undefined}
@@ -533,7 +533,7 @@ function App() {
     {renderRowMenu()}
     {error && <div className="toast error" role="alert"><CircleAlert size={18} /><span>{error}</span><button className="icon-button" aria-label="关闭错误提示" onClick={() => setError("")}><X size={15} /></button></div>}
     {notice && !error && <div className="toast" role="status">{notice}<button className="icon-button" aria-label="关闭通知" onClick={() => setNotice("")}><X size={15} /></button></div>}
-    {editor && <ProjectEditor key={editor.project.id} initial={editor.project} rules={rules} openRules={() => setLibrary(true)} close={() => setEditor(null)} run={run}
+    {editor && <ProjectEditor key={editor.project.id} initial={editor.project} rules={rules} openRules={(project) => setLibrary({ project })} close={() => setEditor(null)} run={run}
       commit={async (project) => {
         await invoke("save_project", { project });
         selectProject(project.id); expand(project.id); await refresh(); setEditor(null);
@@ -549,7 +549,17 @@ function App() {
         setAppearancePreview(null); setSettings(""); setNotice("设置已保存");
       }}
       reload={async () => { await refresh(); await reloadRules(); }} unsaved={workspace.tabs.some(isDirty) || workspaceBusy} run={run} />}
-    {library && <RuleLibrary rules={rules} reload={reloadRules} close={() => setLibrary(false)} run={run} openHelp={() => setRuleHelp(true)} />}
+    {library && <RuleLibrary rules={rules} reload={reloadRules} close={() => setLibrary(null)} run={run} openHelp={() => setRuleHelp(true)}
+      draftReferences={(id) => {
+        const references = workspaceRef.current.tabs.filter((tab) =>
+          isDirty(tab) && (tab.draft.transforms?.header === id || tab.draft.transforms?.params === id))
+          .map(({ draft }) => `接口草稿「${draft.name || "未命名接口"}」`);
+        const project = library.project;
+        if (project?.transforms?.header === id || project?.transforms?.params === id) {
+          references.push(`项目草稿「${project.name || "未命名项目"}」`);
+        }
+        return references;
+      }} />}
     {ruleHelp && <RuleHelp close={() => setRuleHelp(false)} />}
   </main>;
 }
