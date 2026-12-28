@@ -28,7 +28,7 @@ def main():
         platforms[target] = {"url": f"{base}/{filename}", "signature": signature}
 
     checksums = []
-    for filename in dict.fromkeys((*INSTALLERS, *UPDATES.values())):
+    for filename in dict.fromkeys((*INSTALLERS, *UPDATES.values(), "x-api-storage-helper-v1")):
         digest = hashlib.sha256()
         with (RELEASE / filename).open("rb") as artifact:
             for block in iter(lambda: artifact.read(1024 * 1024), b""):

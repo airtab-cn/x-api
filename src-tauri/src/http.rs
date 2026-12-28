@@ -3,7 +3,7 @@ use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE},
     Client, Url,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -37,7 +37,7 @@ pub struct Response {
 #[derive(Default)]
 pub struct Clients(std::sync::Mutex<HashMap<(u64, bool), Client>>);
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct PreRequest {
     pub params: Option<(Rule, Option<String>)>,
     pub header: Option<(Rule, Option<String>)>,

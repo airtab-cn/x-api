@@ -3,10 +3,15 @@ mod http;
 mod model;
 mod rules;
 mod store;
+mod storage_api;
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+mod mac_storage;
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+mod mac_identity;
 mod updater;
 
 use model::*;
-use rusqlite::{params, OptionalExtension};
+use storage_api::Operation;
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -21,47 +26,53 @@ type Pending = Mutex<HashMap<String, oneshot::Sender<()>>>;
 
 #[derive(Default)]
 struct Workspace {
-    store: OnceLock<Arc<store::Store>>,
+    store: OnceLock<Arc<Storage>>,
     opening: tokio::sync::Mutex<()>,
     clients: http::Clients,
     pending: Pending,
 }
+#[cfg(all(target_os = "macos", not(debug_assertions)))]
+type Storage = mac_storage::Client;
+#[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+type Storage = store::Store;
+
+#[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+impl store::Store {
+    fn call<T: serde::de::DeserializeOwned>(&self, operation: Operation) -> Result<T> {
+        storage_api::decode(&storage_api::execute(self, operation))
+    }
+}
+
 impl Workspace {
-    fn store(&self) -> Result<&store::Store> {
-        self.store
-            .get()
-            .map(Arc::as_ref)
-            .ok_or_else(|| "本地存储尚未打开".into())
+    fn store(&self) -> Result<&Storage> {
+        self.store.get().map(Arc::as_ref).ok_or_else(|| "本地存储尚未打开".into())
     }
-    fn shared_store(&self) -> Result<Arc<store::Store>> {
-        self.store
-            .get()
-            .cloned()
-            .ok_or_else(|| "本地存储尚未打开".into())
+
+    fn shared_store(&self) -> Result<Arc<Storage>> {
+        self.store.get().cloned().ok_or_else(|| "本地存储尚未打开".into())
     }
+
     async fn open_store(&self, app: &tauri::AppHandle, allow_keychain_prompt: bool) -> Result<()> {
         if self.store.get().is_some() {
             return Ok(());
         }
-        let _opening = self
-            .opening
-            .try_lock()
-            .map_err(|_| "正在打开存储，请先完成已有的系统授权")?;
+        let _opening = self.opening.try_lock().map_err(|_| "正在打开存储，请先完成已有的系统授权")?;
         if self.store.get().is_some() {
             return Ok(());
         }
-        let directory = app
-            .path()
-            .app_local_data_dir()
-            .map_err(|_| "无法定位本地数据目录")?;
+        let directory = app.path().app_local_data_dir().map_err(|_| "无法定位本地数据目录")?;
+        #[cfg(all(target_os = "macos", not(debug_assertions)))]
+        let store = {
+            let resources = app.path().resource_dir().map_err(|_| "无法定位应用资源")?;
+            let version = app.package_info().version.to_string();
+            background(move || Storage::open(&directory, &resources, &version, allow_keychain_prompt)).await?
+        };
+        #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
         let store = background(move || {
             std::fs::create_dir_all(&directory).map_err(|_| "无法创建本地数据目录")?;
-            store::Store::open(&directory.join("workspace.db"), allow_keychain_prompt)
-        })
-        .await?;
-        self.store
-            .set(Arc::new(store))
-            .map_err(|_| "本地存储已经打开".into())
+            Storage::open(&directory.join("workspace.db"), allow_keychain_prompt)
+        }).await?;
+        self.store.set(Arc::new(store)).map_err(|_| "本地存储已经打开".into())
     }
 }
 
@@ -81,20 +92,18 @@ async fn initial(
     state: State<'_, Workspace>,
     allow_keychain_prompt: Option<bool>,
 ) -> Result<Initial> {
-    state
-        .open_store(&app, allow_keychain_prompt.unwrap_or(false))
-        .await?;
-    let connection = state.store()?.conn()?;
+    state.open_store(&app, allow_keychain_prompt.unwrap_or(false)).await?;
+    let store = state.shared_store()?;
+    let data: storage_api::Initial = background(move || store.call(Operation::Initial)).await?;
     let initial = Initial {
-        projects: store::table(&connection, "SELECT data FROM projects ORDER BY rowid")?,
-        has_root_requests: store::has_root_requests(&connection)?,
-        preferences: store::preferences(&connection)?,
+        projects: data.projects,
+        has_root_requests: data.has_root_requests,
+        preferences: data.preferences,
         version: app.package_info().version.to_string(),
         repository: option_env!("XAPI_REPOSITORY")
             .filter(|url| url.starts_with("https://github.com/"))
             .or(Some("https://github.com/airtab-cn/x-api")),
     };
-    drop(connection);
     apply_window_theme(&app, initial.preferences.appearance.theme);
     Ok(initial)
 }
@@ -107,52 +116,32 @@ fn list_requests(
     offset: u32,
     tag_id: Option<String>,
 ) -> Result<Vec<RequestRow>> {
-    store::request_rows(
-        &*state.store()?.conn()?,
-        project_id.as_deref(),
-        &query,
-        offset,
-        tag_id.as_deref(),
-    )
+    state.store()?.call(Operation::ListRequests(project_id, query, offset, tag_id))
 }
 
 #[tauri::command]
 fn load_request(state: State<'_, Workspace>, id: String) -> Result<Request> {
-    store::request(&*state.store()?.conn()?, &id)
+    state.store()?.call(Operation::LoadRequest(id))
 }
 
 #[tauri::command]
 fn save_project(state: State<'_, Workspace>, project: Project) -> Result<()> {
-    let connection = state.store()?.conn()?;
-    store::require_rules(&connection, &project.transforms)?;
-    store::save_project(&connection, &project)
+    state.store()?.call(Operation::SaveProject(project))
 }
 
 #[tauri::command]
 fn save_request(state: State<'_, Workspace>, request: Request) -> Result<()> {
-    let connection = state.store()?.conn()?;
-    store::require_rules(&connection, &request.transforms)?;
-    store::save_request(&connection, &request)
+    state.store()?.call(Operation::SaveRequest(request))
 }
 
 #[tauri::command]
 fn delete_project(state: State<'_, Workspace>, id: String) -> Result<()> {
-    state
-        .store()?
-        .conn()?
-        .execute("DELETE FROM projects WHERE id=?1", [id])
-        .map_err(store::db_error)?;
-    Ok(())
+    state.store()?.call(Operation::DeleteProject(id))
 }
 
 #[tauri::command]
 fn delete_request(state: State<'_, Workspace>, id: String) -> Result<()> {
-    state
-        .store()?
-        .conn()?
-        .execute("DELETE FROM requests WHERE id=?1", [id])
-        .map_err(store::db_error)?;
-    Ok(())
+    state.store()?.call(Operation::DeleteRequest(id))
 }
 
 #[tauri::command]
@@ -162,18 +151,10 @@ fn save_preferences(
     preferences: Preferences,
     background: Option<String>,
 ) -> Result<()> {
-    let mut connection = state.store()?.conn()?;
-    let mode_changed =
-        store::preferences(&connection)?.appearance.theme != preferences.appearance.theme;
-    let transaction = connection.transaction().map_err(store::db_error)?;
-    store::save_preferences(&transaction, &preferences)?;
-    if let Some(image) = background {
-        store::save_background(&transaction, &image)?;
-    }
-    transaction.commit().map_err(store::db_error)?;
-    drop(connection);
+    let mode = preferences.appearance.theme;
+    let mode_changed: bool = state.store()?.call(Operation::SavePreferences(preferences, background))?;
     if mode_changed {
-        apply_window_theme(&app, preferences.appearance.theme);
+        apply_window_theme(&app, mode);
     }
     Ok(())
 }
@@ -190,7 +171,7 @@ fn apply_window_theme(app: &tauri::AppHandle, mode: ThemeMode) {
 
 #[tauri::command]
 fn load_background(state: State<'_, Workspace>) -> Result<Option<String>> {
-    store::background(&*state.store()?.conn()?)
+    state.store()?.call(Operation::LoadBackground)
 }
 
 #[tauri::command]
@@ -199,114 +180,49 @@ fn save_interpreter(
     language: String,
     executable: String,
 ) -> Result<()> {
-    if !matches!(language.as_str(), "python" | "bash") {
-        return Err("无效的解释器语言".into());
-    }
-    if !executable.is_empty()
-        && (!PathBuf::from(&executable).is_absolute() || !PathBuf::from(&executable).is_file())
-    {
-        return Err("请选择存在的本机解释器文件".into());
-    }
-    state.store()?.conn()?.execute(
-        "INSERT INTO settings VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET data=excluded.data",
-        params![format!("interpreter:{language}"), executable],
-    ).map_err(store::db_error)?;
-    Ok(())
-}
-
-fn interpreter(connection: &rusqlite::Connection, language: &str) -> Result<Option<String>> {
-    let value: Option<String> = connection
-        .query_row(
-            "SELECT data FROM settings WHERE name=?1",
-            [format!("interpreter:{language}")],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(store::db_error)?;
-    Ok(value.filter(|value| !value.is_empty()))
+    state.store()?.call(Operation::SaveInterpreter(language, executable))
 }
 
 #[tauri::command]
 fn get_interpreter(state: State<'_, Workspace>, language: String) -> Result<Option<String>> {
-    interpreter(&*state.store()?.conn()?, &language)
+    state.store()?.call(Operation::GetInterpreter(language))
 }
 
 #[tauri::command]
 fn list_rules(state: State<'_, Workspace>) -> Result<Vec<Rule>> {
-    store::rules(&*state.store()?.conn()?)
+    state.store()?.call(Operation::ListRules)
 }
 
 #[tauri::command]
 fn rule_references(state: State<'_, Workspace>, id: String) -> Result<Vec<String>> {
-    store::rule_references(&*state.store()?.conn()?, &id)
+    state.store()?.call(Operation::RuleReferences(id))
 }
 
 #[tauri::command]
 fn delete_rule(state: State<'_, Workspace>, id: String) -> Result<()> {
-    let mut connection = state.store()?.conn()?;
-    store::delete_rule(&mut connection, &id)
+    state.store()?.call(Operation::DeleteRule(id))
 }
 
 #[tauri::command]
 fn save_rule(state: State<'_, Workspace>, rule: Rule) -> Result<()> {
-    let mut connection = state.store()?.conn()?;
-    let transaction = connection.transaction().map_err(store::db_error)?;
-    store::save_rule(&transaction, &rule)?;
-    transaction
-        .execute(
-            "DELETE FROM trusted WHERE rule_id=?1 AND digest<>?2",
-            params![rule.id, rules::digest(&rule)],
-        )
-        .map_err(store::db_error)?;
-    transaction.commit().map_err(store::db_error)?;
-    Ok(())
+    state.store()?.call(Operation::SaveRule(rule))
 }
 
 #[tauri::command]
 fn trust_rule(state: State<'_, Workspace>, id: String, trusted: bool) -> Result<()> {
-    let connection = state.store()?.conn()?;
-    if trusted {
-        let rule = store::rule(&connection, &id)?;
-        connection.execute("INSERT INTO trusted VALUES (?1,?2) ON CONFLICT(rule_id) DO UPDATE SET digest=excluded.digest",
-            params![rule.id, rules::digest(&rule)]).map_err(store::db_error)?;
-    } else {
-        connection
-            .execute("DELETE FROM trusted WHERE rule_id=?1", [id])
-            .map_err(store::db_error)?;
-    }
-    Ok(())
-}
-
-fn ensure_trusted(connection: &rusqlite::Connection, rule: &Rule) -> Result<()> {
-    let trusted: bool = connection
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM trusted WHERE rule_id=?1 AND digest=?2)",
-            params![rule.id, rules::digest(rule)],
-            |row| row.get(0),
-        )
-        .map_err(store::db_error)?;
-    if !trusted {
-        return Err("此版本的规则未获本机信任，请到规则库审查并信任".into());
-    }
-    Ok(())
+    state.store()?.call(Operation::TrustRule(id, trusted))
 }
 
 #[tauri::command]
 fn rule_trusted(state: State<'_, Workspace>, id: String) -> Result<bool> {
-    let connection = state.store()?.conn()?;
-    let rule = store::rule(&connection, &id)?;
-    Ok(ensure_trusted(&connection, &rule).is_ok())
+    state.store()?.call(Operation::RuleTrusted(id))
 }
 
 #[tauri::command]
 async fn test_rule(state: State<'_, Workspace>, id: String, input: Value) -> Result<Value> {
-    let (rule, runner) = {
-        let connection = state.store()?.conn()?;
-        let rule = store::rule(&connection, &id)?;
-        ensure_trusted(&connection, &rule)?;
-        let runner = interpreter(&connection, &rule.language)?;
-        (rule, runner)
-    };
+    let store = state.shared_store()?;
+    let (rule, runner): (Rule, Option<String>) =
+        background(move || store.call(Operation::RuleForTest(id))).await?;
     if rule.kind == RuleKind::Params
         && matches!(input["bodyKind"].as_str(), Some("form" | "multipart"))
         && !input["body"].is_object()
@@ -320,11 +236,8 @@ async fn test_rule(state: State<'_, Workspace>, id: String, input: Value) -> Res
 
 #[tauri::command]
 fn preview_request(state: State<'_, Workspace>, request: Request) -> Result<http::Preview> {
-    let connection = state.store()?.conn()?;
-    http::preview(
-        store::project(&connection, request.project_id.as_deref())?.as_ref(),
-        &request,
-    )
+    let project: Option<Project> = state.store()?.call(Operation::ProjectForRequest(request.project_id.clone()))?;
+    http::preview(project.as_ref(), &request)
 }
 
 #[tauri::command]
@@ -334,39 +247,9 @@ async fn send_request(
     operation: String,
     confirmed_environment: Option<String>,
 ) -> Result<http::Response> {
-    let (project, rules) = {
-        let connection = state.store()?.conn()?;
-        let project = store::project(&connection, request.project_id.as_deref())?;
-        request.validate(project.as_ref())?;
-        let load = |id: Option<&str>, kind| -> Result<_> {
-            id.map(|id| {
-                let rule = store::rule(&connection, id)?;
-                if rule.kind != kind {
-                    return Err("所选前置规则与处理模块不匹配".into());
-                }
-                ensure_trusted(&connection, &rule)?;
-                let runner = interpreter(&connection, &rule.language)?;
-                Ok((rule, runner))
-            })
-            .transpose()
-        };
-        let transforms = if request.inherit_rule {
-            project.as_ref().map(|project| &project.transforms)
-        } else {
-            Some(&request.transforms)
-        };
-        let rules = http::PreRequest {
-            params: load(
-                transforms.and_then(|rules| rules.params.as_deref()),
-                RuleKind::Params,
-            )?,
-            header: load(
-                transforms.and_then(|rules| rules.header.as_deref()),
-                RuleKind::Header,
-            )?,
-        };
-        (project, rules)
-    };
+    let store = state.shared_store()?;
+    let request_for_storage = request.clone();
+    let (project, rules) = background(move || store.call(Operation::PrepareRequest(request_for_storage))).await?;
     let (cancel, cancelled) = oneshot::channel();
     {
         let mut pending = state.pending.lock().map_err(|_| "请求队列不可用")?;
@@ -386,13 +269,9 @@ async fn send_request(
         .map_err(|_| "请求队列不可用")?
         .remove(&operation);
     if let Ok(response) = &response {
-        if let Ok(connection) = state.store()?.conn() {
-            let _ = connection.execute(
-                "INSERT INTO history (request_id,status,elapsed) VALUES (?1,?2,?3)",
-                params![request_id, response.status, response.elapsed],
-            );
-            let _ = connection.execute("DELETE FROM history WHERE id IN (SELECT id FROM history ORDER BY id DESC LIMIT -1 OFFSET 500)", []);
-        }
+        let store = state.shared_store()?;
+        let operation = Operation::RecordResponse(request_id, response.status, response.elapsed);
+        let _ = background(move || store.call::<()>(operation)).await;
     }
     response
 }
@@ -410,33 +289,9 @@ fn cancel_request(state: State<'_, Workspace>, operation: String) -> Result<()> 
     Ok(())
 }
 
-#[derive(Serialize)]
-struct HistoryEntry {
-    at: u64,
-    status: u16,
-    elapsed: u64,
-}
-
 #[tauri::command]
-fn request_history(state: State<'_, Workspace>, id: String) -> Result<Vec<HistoryEntry>> {
-    let connection = state.store()?.conn()?;
-    let mut statement = connection
-        .prepare(
-            "SELECT at,status,elapsed FROM history WHERE request_id=?1 ORDER BY id DESC LIMIT 40",
-        )
-        .map_err(store::db_error)?;
-    let entries = statement
-        .query_map([id], |row| {
-            Ok(HistoryEntry {
-                at: row.get(0)?,
-                status: row.get(1)?,
-                elapsed: row.get(2)?,
-            })
-        })
-        .map_err(store::db_error)?;
-    entries
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(store::db_error)
+fn request_history(state: State<'_, Workspace>, id: String) -> Result<Vec<storage_api::HistoryEntry>> {
+    state.store()?.call(Operation::RequestHistory(id))
 }
 
 async fn background<T: Send + 'static>(
@@ -456,16 +311,7 @@ async fn export_backup(
     secrets: bool,
 ) -> Result<()> {
     let store = state.shared_store()?;
-    background(move || {
-        backup::export(
-            &*store.conn()?,
-            &path,
-            project_id.as_deref(),
-            password,
-            secrets,
-        )
-    })
-    .await
+    background(move || store.call(Operation::ExportBackup(path, project_id, password, secrets))).await
 }
 
 #[tauri::command]
@@ -480,7 +326,7 @@ async fn import_backup(
     password: String,
 ) -> Result<usize> {
     let store = state.shared_store()?;
-    background(move || backup::import(&store, &path, password)).await
+    background(move || store.call(Operation::ImportBackup(path, password))).await
 }
 
 #[cfg(target_os = "macos")]

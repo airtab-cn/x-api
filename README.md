@@ -15,7 +15,7 @@
 
 从 0.2.x 试用版首次升级到 1.0.0 时，请手动下载安装。安装 1.0.0 后，可在「设置 → 关于与更新」检查并直接下载后续版本。应用从 GitHub Releases 获取更新，显示下载进度并在安装前校验发布签名。
 
-macOS 启动时只静默读取钥匙串。若系统因钥匙串锁定、版本签名变化等原因要求验证，应用会显示「解锁本地存储」；只有点击这个按钮后才会发起系统授权。x-api 不接收 Mac 登录密码，拒绝不会改动数据库或密钥。窗口默认不是全屏，使用 macOS 原生关闭、最小化和缩放控件。
+macOS 版通过固定的存储助手读写现有 SQLCipher 数据。已有用户首次升级后，若看到「解锁本地存储」，请点击并在 macOS 钥匙串窗口选择「始终允许」。之后常规 x-api 更新沿用同一个助手和授权。系统钥匙串被锁定或已撤销授权时，仍由 macOS 按系统设置处理。
 
 ## 使用
 
@@ -57,6 +57,6 @@ macOS 需要 Xcode 命令行工具。Windows 交叉打包从 macOS 运行，需�
 
 同步更新 `package.json`、`package-lock.json`、`src-tauri/Cargo.toml` 和 `src-tauri/Cargo.lock` 中的应用版本，并在 `docs/release-notes/` 添加对应的 `v版本.md`。Tauri 配置直接读取 `package.json` 的版本。
 
-打包时通过 `TAURI_SIGNING_PRIVATE_KEY` 指定与客户端公钥配套的原始签名私钥，再运行两个打包脚本和 `python3 scripts/release-assets.py`。将同一份 `release/` 产物上传到 GitHub Releases 和 Gitee 发行版，tag 使用 `v版本`。GitHub 的 `latest.json` 和它指向的更新包、签名应随同发布。私钥和仓库凭证只存放在本机受保护的位置。更新制品格式见 [Tauri 更新文档](https://v2.tauri.app/plugin/updater/)。
+打包时通过 `TAURI_SIGNING_PRIVATE_KEY` 指定与客户端公钥配套的原始签名私钥，再运行两个打包脚本和 `python3 scripts/release-assets.py`。将同一份 `release/` 产物上传到 GitHub Releases 和 Gitee 发行版，tag 使用 `v版本`。GitHub 的 `latest.json` 和它指向的更新包、签名应随同发布。后续 macOS 版本沿用发布的存储助手和仓库内固定的 SHA-256。私钥和仓库凭证只存放在本机受保护的位置。更新制品格式见 [Tauri 更新文档](https://v2.tauri.app/plugin/updater/)。
 
 代码沿用仓库的 [Apache License 2.0](LICENSE)。

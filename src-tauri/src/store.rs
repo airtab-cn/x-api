@@ -46,6 +46,16 @@ fn load_key(path: &Path, _allow_keychain_prompt: bool) -> Result<Zeroizing<Strin
             None
         }
     };
+    #[cfg(target_os = "macos")]
+    if option_env!("XAPI_STORAGE_TEST_NAMESPACE").is_some() {
+        use security_framework::os::macos::{keychain::SecKeychain, passwords::find_generic_password};
+        let keychain = SecKeychain::open(path.with_file_name("test.keychain-db"))
+            .map_err(|_| "无法打开测试钥匙串")?;
+        let (key, _) = find_generic_password(Some(&[keychain]), "app.xapi.desktop", "database-v1")
+            .map_err(|error| credential_error(keyring::Error::PlatformFailure(Box::new(error)), "无法打开测试凭据"))?;
+        return std::str::from_utf8(&key)
+            .map(|value| Zeroizing::new(value.to_owned())).map_err(|_| "测试凭据格式无效".into());
+    }
     load_existing_or_create(path)
 }
 
